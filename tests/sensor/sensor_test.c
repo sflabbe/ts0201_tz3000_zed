@@ -851,14 +851,20 @@ static void onoff_cases(void)
               "not testable on the host");
 }
 
-/* Execute the single armed repeat timer. Returns the command it transmitted,
- * or -1 when no timer was armed or no command came out of it. */
-static int run_repeat_timer(u8 *ep)
-{
-    int before = g_stub.n_onoff_cmd;
-    int fired = 0;
+/* What executing the armed repeat timers produced. `armed` and `commands` are
+ * counted separately: -1 from run_repeat_timer() alone cannot tell "no command",
+ * "two commands" and "one command of value -1" apart. */
+typedef struct {
+    int armed;                  /* timers live before execution */
+    int commands;               /* commands transmitted by executing them */
+    u8  cmd;                    /* last transmitted command */
+    u8  ep;
+} repeat_result_t;
 
-    *ep = 0;
+static repeat_result_t run_repeat(void)
+{
+    repeat_result_t r = { 0, 0, 0, 0 };
+    int before = g_stub.n_onoff_cmd;
 
     for (int i = 0; stub_timer_entry(i); i++) {
         ev_timer_event_t *evt = stub_timer_entry(i);
@@ -867,17 +873,32 @@ static int run_repeat_timer(u8 *ep)
             continue;
         }
 
+        r.armed++;
         evt->cb(evt->data);
-        fired++;
     }
 
-    if (fired != 1 || g_stub.n_onoff_cmd != before + 1) {
+    r.commands = g_stub.n_onoff_cmd - before;
+    r.cmd = g_stub.last_onoff_cmd;
+    r.ep = g_stub.last_onoff_ep;
+
+    return r;
+}
+
+/* Execute the single armed repeat timer. Returns the command it transmitted,
+ * or -1 when no timer was armed or no command came out of it. */
+static int run_repeat_timer(u8 *ep)
+{
+    repeat_result_t r = run_repeat();
+
+    *ep = 0;
+
+    if (r.armed != 1 || r.commands != 1) {
         return -1;
     }
 
-    *ep = g_stub.last_onoff_ep;
+    *ep = r.ep;
 
-    return g_stub.last_onoff_cmd;
+    return r.cmd;
 }
 
 /* Separate actuators (F02.2 A): each channel keeps its own demand, so the repeat
@@ -991,15 +1012,132 @@ static void shared_recovery_cases(void)
         g_zcl_temperatureAttrs.value = cases[i].temp;
         g_zcl_humidityAttrs.value = cases[i].hum;
         proc_temp_hum_onoff();
-        u8 ep = 0;
-        int cmd = run_repeat_timer(&ep);
+        repeat_result_t r = run_repeat();
 
         snprintf(name, sizeof(name), "sensor/onoff: shared actuator, %s", cases[i].label);
         snprintf(row, sizeof(row),
-                 "armed %d -> %d, repeat %d on ep %d, want %d, commands %d -> %d",
-                 posts, g_stub.n_timer_post, cmd, ep, cases[i].cmd,
+                 "armed %d -> %d, repeat %d on ep %d (%d commands), want %d, commands %d -> %d",
+                 posts, g_stub.n_timer_post, r.cmd, r.ep, r.commands, cases[i].cmd,
                  commands, g_stub.n_onoff_cmd);
-        t_check(name, T_EXPECT_PASS, cmd == cases[i].cmd, row);
+        t_check(name, T_EXPECT_PASS, cases[i].cmd < 0
+                ? (r.armed == 0 && r.commands == 0)
+                : (r.armed == 1 && r.commands == 1 && r.cmd == cases[i].cmd), row);
+    }
+}
+
+/* The nine demand states of the shared actuator: the attribute values plus the
+ * command the repeat has to carry. -1 means "no measurement-driven command". */
+typedef struct {
+    const char *label;
+    int16_t  temp;
+    uint16_t hum;
+    int      expect;
+} demand_state_t;
+
+/* The values sit outside the hysteresis band, so each state forces its demand
+ * from any previous state and the expected command is path independent. */
+static const demand_state_t demand_states[] = {
+    { "temperature ON, humidity ON",       1700, 3900, ZCL_CMD_ONOFF_ON  },
+    { "temperature ON, humidity OFF",      1700, 6200, ZCL_CMD_ONOFF_ON  },
+    { "temperature ON, humidity invalid",  1700, SENSOR_HUMIDITY_INVALID, ZCL_CMD_ONOFF_ON },
+    { "temperature OFF, humidity ON",      2600, 3900, ZCL_CMD_ONOFF_ON  },
+    { "temperature OFF, humidity OFF",     2600, 6200, ZCL_CMD_ONOFF_OFF },
+    { "temperature OFF, humidity invalid", 2600, SENSOR_HUMIDITY_INVALID, ZCL_CMD_ONOFF_OFF },
+    { "temperature invalid, humidity ON",  SENSOR_TEMPERATURE_INVALID, 3900, ZCL_CMD_ONOFF_ON },
+    { "temperature invalid, humidity OFF", SENSOR_TEMPERATURE_INVALID, 6200, ZCL_CMD_ONOFF_OFF },
+    { "temperature invalid, humidity invalid",
+      SENSOR_TEMPERATURE_INVALID, SENSOR_HUMIDITY_INVALID, -1 },
+};
+
+/* Every transition between those states. The source state leaves a repeat timer
+ * running, as the periodic SDK timer does, so the target state has to reconcile
+ * it with the new aggregate demand. */
+static void shared_demand_transition_cases(void)
+{
+    const unsigned n = sizeof(demand_states) / sizeof(demand_states[0]);
+    char name[144];
+    char row[176];
+
+    for (unsigned s = 0; s < n; s++) {
+        for (unsigned d = 0; d < n; d++) {
+            onoff_reset();
+            onoff_bind(APP_ENDPOINT1);
+            onoff_bind(APP_ENDPOINT2);
+            g_stub.one_device = 1;
+            config.temperature_onoff = 1;
+            config.humidity_onoff = 1;
+            config.repeat_cmd = 1;
+            g_zcl_temperatureAttrs.temperature_onoff_high = 2500;
+            g_zcl_temperatureAttrs.temperature_onoff_low = 1800;
+            g_zcl_humidityAttrs.humidity_onoff_high = 6000;
+            g_zcl_humidityAttrs.humidity_onoff_low = 4000;
+            g_zcl_onOffSwitchCfgAttrs[0].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+            g_zcl_onOffSwitchCfgAttrs[1].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+
+            g_zcl_temperatureAttrs.value = demand_states[s].temp;
+            g_zcl_humidityAttrs.value = demand_states[s].hum;
+            proc_temp_hum_onoff();
+            run_repeat();
+
+            g_zcl_temperatureAttrs.value = demand_states[d].temp;
+            g_zcl_humidityAttrs.value = demand_states[d].hum;
+            proc_temp_hum_onoff();
+            repeat_result_t r = run_repeat();
+
+            snprintf(name, sizeof(name), "sensor/onoff: shared demand %s -> %s",
+                     demand_states[s].label, demand_states[d].label);
+            snprintf(row, sizeof(row), "armed %d, commands %d, last %d on ep %d, want %d",
+                     r.armed, r.commands, r.cmd, r.ep, demand_states[d].expect);
+            t_check(name, T_EXPECT_PASS, demand_states[d].expect < 0
+                    ? (r.armed == 0 && r.commands == 0)
+                    : (r.armed == 1 && r.commands == 1 &&
+                       r.cmd == demand_states[d].expect), row);
+        }
+    }
+}
+
+/* The reported chain: an ON demand, a single invalid channel, then the same
+ * demand restored while the surviving channel keeps its timer armed. */
+static void shared_repeat_chain_cases(void)
+{
+    static const struct {
+        const char *label;
+        int16_t  temp;
+        uint16_t hum;
+        int      expect;
+    } steps[] = {
+        { "temperature demands ON", 2000, 7000, ZCL_CMD_ONOFF_ON },
+        { "temperature invalid", SENSOR_TEMPERATURE_INVALID, 7000, ZCL_CMD_ONOFF_OFF },
+        { "temperature restored", 2000, 7000, ZCL_CMD_ONOFF_ON },
+    };
+    char name[128];
+    char row[160];
+
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT1);
+    onoff_bind(APP_ENDPOINT2);
+    g_stub.one_device = 1;
+    config.temperature_onoff = 1;
+    config.humidity_onoff = 1;
+    config.repeat_cmd = 1;
+    g_zcl_temperatureAttrs.temperature_onoff_high = 2500;
+    g_zcl_temperatureAttrs.temperature_onoff_low = 1800;
+    g_zcl_humidityAttrs.humidity_onoff_high = 6000;
+    g_zcl_humidityAttrs.humidity_onoff_low = 4000;
+    g_zcl_onOffSwitchCfgAttrs[0].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    g_zcl_onOffSwitchCfgAttrs[1].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+
+    for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        g_zcl_temperatureAttrs.value = steps[i].temp;
+        g_zcl_humidityAttrs.value = steps[i].hum;
+        proc_temp_hum_onoff();
+        repeat_result_t r = run_repeat();
+
+        snprintf(name, sizeof(name), "sensor/onoff: shared chain, %s", steps[i].label);
+        snprintf(row, sizeof(row), "armed %d, commands %d, last %d on ep %d, want %d",
+                 r.armed, r.commands, r.cmd, r.ep, steps[i].expect);
+        t_check(name, T_EXPECT_PASS, r.armed == 1 && r.commands == 1 &&
+                r.cmd == steps[i].expect, row);
     }
 }
 
@@ -1010,6 +1148,8 @@ int main(void)
     onoff_cases();
     separate_recovery_cases();
     shared_recovery_cases();
+    shared_demand_transition_cases();
+    shared_repeat_chain_cases();
 
     return t_finish("sensor");
 }

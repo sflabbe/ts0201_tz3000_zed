@@ -132,6 +132,21 @@ the post counter. The shared repeat follows the state machine's OR rule: an ON
 demand from either valid channel wins, OFF is repeated only when no valid
 channel demands ON, and an invalid channel does not vote.
 
+`shared_demand_transition_cases()` pins all 81 transitions between the nine
+demand states (ON, OFF and invalid per channel). The values sit outside the
+hysteresis band, so every state forces its demand from any previous state and
+the expected command is path independent. `shared_repeat_chain_cases()` keeps
+the reported sequence (ON, invalid, restored) explicit. Both use
+`run_repeat()`, which reports the number of armed timers and the number of
+transmitted commands separately: `run_repeat_timer()` returns -1 for "no
+command", "two commands" and "one command" alike, so the both-invalid cases
+assert zero armed timers and zero commands explicitly.
+
+`shared_repeat_resume()` reconciles a running timer with the aggregate demand
+instead of returning early when one exists: a timer left over from a channel
+that has since been invalidated is replaced, which is what keeps the command
+consistent after recovery.
+
 ## Mock limitations
 
 - Reporting: no sleep or poll jitter, no retransmission, no APS fragmentation,

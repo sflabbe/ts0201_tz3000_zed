@@ -56,7 +56,7 @@ infrastructure.
   logic holds its state and stops its repeat command while the attribute holds
   an invalid value.
 - Host suite: the sensor suite is rewritten around validity and now exercises
-  `src/app_on_off.c` as well; 116 cases (54 of them sensor), 12 expected
+  `src/app_on_off.c` as well; 200 cases (138 of them sensor), 12 expected
   reporting/battery defects unchanged, no unexpected result.
 - F02.1 follow-up: combined temperature/humidity control no longer re-arms the
   repeat timer it just cancelled, both repeat callbacks refuse an invalid
@@ -67,6 +67,10 @@ infrastructure.
   actuators recover in both states, and the shared-actuator repeat carries the
   aggregate demand (ON if any valid channel demands ON) instead of the demand of
   the first valid channel.
+- F02.3 follow-up: a running repeat timer is reconciled with the aggregate
+  demand instead of suppressing the re-arm, so a timer left over from an
+  invalidated channel cannot invert the command after recovery. All 81
+  transitions between the nine demand states are pinned.
 - Not done: I2C bus recovery and plausibility filtering of physically impossible
   values - no demonstrated failure required them.
 

@@ -208,20 +208,43 @@ static int32_t hum_cmd_repeatCb(void *args) {
     return 0;
 }
 
-/* Arm one repeat timer for the shared actuator. The state machine is an OR: an
- * ON demand from either valid channel wins, OFF is sent only when no valid
- * channel demands ON, and an invalid channel does not vote. The repeat has to
- * carry the same command, so it follows the same rule. */
+/* Keep one repeat timer armed for the shared actuator, carrying the aggregate
+ * demand: an ON demand from either valid channel wins, OFF is repeated only
+ * when no valid channel demands ON, and an invalid channel does not vote.
+ * A running timer is reconciled against that demand, because it can still
+ * carry the command of a channel that has been invalidated since. */
 static void shared_repeat_resume(uint8_t t_ep, uint8_t h_ep, uint32_t seconds) {
     bool t_on = temp_valid() && sw_onoff[TEMP_IDX] == ON;
     bool h_on = hum_valid() && sw_onoff[HUM_IDX] == ON;
+    bool want_temp;
+    bool want_hum;
 
-    if (timerTempEvt || timerHumEvt || !config.repeat_cmd) return;
+    if (!config.repeat_cmd) return;
 
-    if (t_on) timerTempEvt = TL_ZB_TIMER_SCHEDULE(temp_cmd_repeatCb, (void *)((uint32_t)t_ep), seconds);
-    else if (h_on) timerHumEvt = TL_ZB_TIMER_SCHEDULE(hum_cmd_repeatCb, (void *)((uint32_t)h_ep), seconds);
-    else if (temp_valid() && sw_onoff[TEMP_IDX] == OFF) timerTempEvt = TL_ZB_TIMER_SCHEDULE(temp_cmd_repeatCb, (void *)((uint32_t)t_ep), seconds);
-    else if (hum_valid() && sw_onoff[HUM_IDX] == OFF) timerHumEvt = TL_ZB_TIMER_SCHEDULE(hum_cmd_repeatCb, (void *)((uint32_t)h_ep), seconds);
+    want_temp = t_on || (!h_on && temp_valid() && sw_onoff[TEMP_IDX] == OFF);
+    want_hum = h_on || (!want_temp && hum_valid() && sw_onoff[HUM_IDX] == OFF);
+
+    if (!want_temp && !want_hum) {
+        if (timerTempEvt) TL_ZB_TIMER_CANCEL(&timerTempEvt);
+        if (timerHumEvt) TL_ZB_TIMER_CANCEL(&timerHumEvt);
+        return;
+    }
+
+    if (want_temp && timerTempEvt) {
+        if (timerHumEvt) TL_ZB_TIMER_CANCEL(&timerHumEvt);
+        return;
+    }
+
+    if (want_hum && timerHumEvt) {
+        if (timerTempEvt) TL_ZB_TIMER_CANCEL(&timerTempEvt);
+        return;
+    }
+
+    if (timerTempEvt) TL_ZB_TIMER_CANCEL(&timerTempEvt);
+    if (timerHumEvt) TL_ZB_TIMER_CANCEL(&timerHumEvt);
+
+    if (want_temp) timerTempEvt = TL_ZB_TIMER_SCHEDULE(temp_cmd_repeatCb, (void *)((uint32_t)t_ep), seconds);
+    else timerHumEvt = TL_ZB_TIMER_SCHEDULE(hum_cmd_repeatCb, (void *)((uint32_t)h_ep), seconds);
 }
 
 static void proc_temp_onoff(uint8_t ep) {
