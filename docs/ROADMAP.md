@@ -56,13 +56,17 @@ infrastructure.
   logic holds its state and stops its repeat command while the attribute holds
   an invalid value.
 - Host suite: the sensor suite is rewritten around validity and now exercises
-  `src/app_on_off.c` as well; 103 cases (41 of them sensor), 12 expected
+  `src/app_on_off.c` as well; 116 cases (54 of them sensor), 12 expected
   reporting/battery defects unchanged, no unexpected result.
 - F02.1 follow-up: combined temperature/humidity control no longer re-arms the
   repeat timer it just cancelled, both repeat callbacks refuse an invalid
   measurement, an invalid channel cannot suppress the valid one, and the
   repeat resumes after recovery without a state change. Offset changes are
   refused after any failed acquisition, not only after invalidation.
+- F02.2 follow-up: the repeat resumes in the OFF state as well, so separate
+  actuators recover in both states, and the shared-actuator repeat carries the
+  aggregate demand (ON if any valid channel demands ON) instead of the demand of
+  the first valid channel.
 - Not done: I2C bus recovery and plausibility filtering of physically impossible
   values - no demonstrated failure required them.
 

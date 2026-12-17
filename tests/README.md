@@ -124,6 +124,14 @@ inside the hysteresis band. The callback only repeats while the value is still
 on the side of `temp_save`/`hum_save` it commanded for; that is upstream
 behaviour and is not changed.
 
+Recovery cases are table-driven: `separate_recovery_cases()` runs the ON and
+OFF demand of each actuator, `shared_recovery_cases()` runs the four ON/OFF
+combinations plus the three invalid masks. Each row executes the armed timer
+through `run_repeat_timer()` and compares the transmitted command, not just
+the post counter. The shared repeat follows the state machine's OR rule: an ON
+demand from either valid channel wins, OFF is repeated only when no valid
+channel demands ON, and an invalid channel does not vote.
+
 ## Mock limitations
 
 - Reporting: no sleep or poll jitter, no retransmission, no APS fragmentation,

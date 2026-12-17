@@ -851,11 +851,165 @@ static void onoff_cases(void)
               "not testable on the host");
 }
 
+/* Execute the single armed repeat timer. Returns the command it transmitted,
+ * or -1 when no timer was armed or no command came out of it. */
+static int run_repeat_timer(u8 *ep)
+{
+    int before = g_stub.n_onoff_cmd;
+    int fired = 0;
+
+    *ep = 0;
+
+    for (int i = 0; stub_timer_entry(i); i++) {
+        ev_timer_event_t *evt = stub_timer_entry(i);
+
+        if (!evt->used || !evt->cb) {
+            continue;
+        }
+
+        evt->cb(evt->data);
+        fired++;
+    }
+
+    if (fired != 1 || g_stub.n_onoff_cmd != before + 1) {
+        return -1;
+    }
+
+    *ep = g_stub.last_onoff_ep;
+
+    return g_stub.last_onoff_cmd;
+}
+
+/* Separate actuators (F02.2 A): each channel keeps its own demand, so the repeat
+ * has to resume after an outage in the ON and in the OFF state. */
+static void separate_recovery_cases(void)
+{
+    static const struct {
+        const char *label;
+        u8   ep;
+        u8   is_temp;
+        int  value;
+        u8   cmd;
+    } cases[] = {
+        { "temperature ON",  APP_ENDPOINT1, 1, 2000, ZCL_CMD_ONOFF_ON  },
+        { "temperature OFF", APP_ENDPOINT1, 1, 2600, ZCL_CMD_ONOFF_OFF },
+        { "humidity ON",     APP_ENDPOINT2, 0, 5000, ZCL_CMD_ONOFF_ON  },
+        { "humidity OFF",    APP_ENDPOINT2, 0, 7000, ZCL_CMD_ONOFF_OFF },
+    };
+    char name[96];
+    char row[176];
+
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        onoff_reset();
+        onoff_bind(cases[i].ep);
+        config.temperature_onoff = cases[i].is_temp ? 1 : 0;
+        config.humidity_onoff = cases[i].is_temp ? 0 : 1;
+        config.repeat_cmd = 1;
+        g_stub.one_device = 0;
+        g_zcl_temperatureAttrs.temperature_onoff_high = 2500;
+        g_zcl_temperatureAttrs.temperature_onoff_low = 1800;
+        g_zcl_humidityAttrs.humidity_onoff_high = 6000;
+        g_zcl_humidityAttrs.humidity_onoff_low = 4000;
+        g_zcl_onOffSwitchCfgAttrs[0].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+        g_zcl_onOffSwitchCfgAttrs[1].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+
+        if (cases[i].is_temp) g_zcl_temperatureAttrs.value = (int16_t)cases[i].value;
+        else g_zcl_humidityAttrs.value = (uint16_t)cases[i].value;
+        proc_temp_hum_onoff();
+        int commands = g_stub.n_onoff_cmd;
+
+        if (cases[i].is_temp) g_zcl_temperatureAttrs.value = SENSOR_TEMPERATURE_INVALID;
+        else g_zcl_humidityAttrs.value = SENSOR_HUMIDITY_INVALID;
+        proc_temp_hum_onoff();
+        int posts = g_stub.n_timer_post;
+
+        if (cases[i].is_temp) g_zcl_temperatureAttrs.value = (int16_t)cases[i].value;
+        else g_zcl_humidityAttrs.value = (uint16_t)cases[i].value;
+        proc_temp_hum_onoff();
+        u8 ep = 0;
+        int cmd = run_repeat_timer(&ep);
+
+        snprintf(name, sizeof(name), "sensor/onoff: separate actuator, %s recovery",
+                 cases[i].label);
+        snprintf(row, sizeof(row),
+                 "demand %d commands, armed %d -> %d, repeat %d on ep %d, want %d on ep %d",
+                 commands, posts, g_stub.n_timer_post, cmd, ep, cases[i].cmd, cases[i].ep);
+        t_check(name, T_EXPECT_PASS,
+                commands > 0 && g_stub.n_timer_post == posts + 1 &&
+                cmd == cases[i].cmd && ep == cases[i].ep, row);
+    }
+}
+
+/* Shared actuator (F02.2 B): the aggregate demand is an OR over the valid
+ * channels, and the repeat has to carry the same command. */
+static void shared_recovery_cases(void)
+{
+    static const struct {
+        const char *label;
+        int16_t  temp;
+        uint16_t hum;
+        int      cmd;           /* -1: no repeat may be armed */
+    } cases[] = {
+        { "temperature ON, humidity ON",   2000, 5000, ZCL_CMD_ONOFF_ON  },
+        { "temperature ON, humidity OFF",  2000, 7000, ZCL_CMD_ONOFF_ON  },
+        { "temperature OFF, humidity ON",  2600, 5000, ZCL_CMD_ONOFF_ON  },
+        { "temperature OFF, humidity OFF", 2600, 7000, ZCL_CMD_ONOFF_OFF },
+        { "temperature invalid, humidity ON",  SENSOR_TEMPERATURE_INVALID, 5000, ZCL_CMD_ONOFF_ON  },
+        { "temperature invalid, humidity OFF", SENSOR_TEMPERATURE_INVALID, 7000, ZCL_CMD_ONOFF_OFF },
+        { "humidity invalid, temperature ON",  2000, SENSOR_HUMIDITY_INVALID, ZCL_CMD_ONOFF_ON  },
+        { "humidity invalid, temperature OFF", 2600, SENSOR_HUMIDITY_INVALID, ZCL_CMD_ONOFF_OFF },
+        { "both invalid", SENSOR_TEMPERATURE_INVALID, SENSOR_HUMIDITY_INVALID, -1 },
+    };
+    char name[112];
+    char row[176];
+
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        onoff_reset();
+        onoff_bind(APP_ENDPOINT1);
+        onoff_bind(APP_ENDPOINT2);
+        g_stub.one_device = 1;
+        config.temperature_onoff = 1;
+        config.humidity_onoff = 1;
+        config.repeat_cmd = 1;
+        g_zcl_temperatureAttrs.temperature_onoff_high = 2500;
+        g_zcl_temperatureAttrs.temperature_onoff_low = 1800;
+        g_zcl_humidityAttrs.humidity_onoff_high = 6000;
+        g_zcl_humidityAttrs.humidity_onoff_low = 4000;
+        g_zcl_onOffSwitchCfgAttrs[0].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+        g_zcl_onOffSwitchCfgAttrs[1].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+
+        /* Both channels demand ON, then the shared actuator loses both sensors. */
+        g_zcl_temperatureAttrs.value = 2000;
+        g_zcl_humidityAttrs.value = 5000;
+        proc_temp_hum_onoff();
+        g_zcl_temperatureAttrs.value = SENSOR_TEMPERATURE_INVALID;
+        g_zcl_humidityAttrs.value = SENSOR_HUMIDITY_INVALID;
+        proc_temp_hum_onoff();
+        int posts = g_stub.n_timer_post;
+        int commands = g_stub.n_onoff_cmd;
+
+        g_zcl_temperatureAttrs.value = cases[i].temp;
+        g_zcl_humidityAttrs.value = cases[i].hum;
+        proc_temp_hum_onoff();
+        u8 ep = 0;
+        int cmd = run_repeat_timer(&ep);
+
+        snprintf(name, sizeof(name), "sensor/onoff: shared actuator, %s", cases[i].label);
+        snprintf(row, sizeof(row),
+                 "armed %d -> %d, repeat %d on ep %d, want %d, commands %d -> %d",
+                 posts, g_stub.n_timer_post, cmd, ep, cases[i].cmd,
+                 commands, g_stub.n_onoff_cmd);
+        t_check(name, T_EXPECT_PASS, cmd == cases[i].cmd, row);
+    }
+}
+
 int main(void)
 {
     driver_cases();
     app_cases();
     onoff_cases();
+    separate_recovery_cases();
+    shared_recovery_cases();
 
     return t_finish("sensor");
 }

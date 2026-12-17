@@ -208,6 +208,22 @@ static int32_t hum_cmd_repeatCb(void *args) {
     return 0;
 }
 
+/* Arm one repeat timer for the shared actuator. The state machine is an OR: an
+ * ON demand from either valid channel wins, OFF is sent only when no valid
+ * channel demands ON, and an invalid channel does not vote. The repeat has to
+ * carry the same command, so it follows the same rule. */
+static void shared_repeat_resume(uint8_t t_ep, uint8_t h_ep, uint32_t seconds) {
+    bool t_on = temp_valid() && sw_onoff[TEMP_IDX] == ON;
+    bool h_on = hum_valid() && sw_onoff[HUM_IDX] == ON;
+
+    if (timerTempEvt || timerHumEvt || !config.repeat_cmd) return;
+
+    if (t_on) timerTempEvt = TL_ZB_TIMER_SCHEDULE(temp_cmd_repeatCb, (void *)((uint32_t)t_ep), seconds);
+    else if (h_on) timerHumEvt = TL_ZB_TIMER_SCHEDULE(hum_cmd_repeatCb, (void *)((uint32_t)h_ep), seconds);
+    else if (temp_valid() && sw_onoff[TEMP_IDX] == OFF) timerTempEvt = TL_ZB_TIMER_SCHEDULE(temp_cmd_repeatCb, (void *)((uint32_t)t_ep), seconds);
+    else if (hum_valid() && sw_onoff[HUM_IDX] == OFF) timerHumEvt = TL_ZB_TIMER_SCHEDULE(hum_cmd_repeatCb, (void *)((uint32_t)h_ep), seconds);
+}
+
 static void proc_temp_onoff(uint8_t ep) {
 
     uint8_t idx = ep - 1;
@@ -288,10 +304,10 @@ static void proc_temp_onoff(uint8_t ep) {
                         cmdOnOff(ep, ZCL_CMD_ONOFF_OFF);
                     }
                 }
-
-                if (!one_device && !timerTempEvt && config.repeat_cmd)
-                    timerTempEvt = TL_ZB_TIMER_SCHEDULE(temp_cmd_repeatCb, (void *)((uint32_t)ep), seconds);
             }
+
+            if (!one_device && !timerTempEvt && config.repeat_cmd)
+                timerTempEvt = TL_ZB_TIMER_SCHEDULE(temp_cmd_repeatCb, (void *)((uint32_t)ep), seconds);
         }
     }
 }
@@ -404,10 +420,10 @@ static void proc_hum_onoff(uint8_t ep) {
                     }
                     APP_DEBUG(HUMIDITY_TEST, "OFF. hum: %d%%\r\n", humAttrs->value / 100);
                 }
-
-                if (!one_device && !timerHumEvt && config.repeat_cmd)
-                    timerHumEvt = TL_ZB_TIMER_SCHEDULE(hum_cmd_repeatCb, (void *)((uint32_t)ep), seconds);
             }
+
+            if (!one_device && !timerHumEvt && config.repeat_cmd)
+                timerHumEvt = TL_ZB_TIMER_SCHEDULE(hum_cmd_repeatCb, (void *)((uint32_t)ep), seconds);
         }
     }
 }
@@ -526,12 +542,8 @@ static void procTempHumOnOff(uint8_t t_ep, uint8_t h_ep) {
 
             /* Both timers are cancelled while a measurement is invalid, so
              * the repeat has to resume once it is valid again even when the
-             * value stayed inside the hysteresis band. One shared actuator
-             * needs one repeat stream, so only one channel is armed. */
-            if (!timerTempEvt && !timerHumEvt && config.repeat_cmd) {
-                if (temp_valid()) timerTempEvt = TL_ZB_TIMER_SCHEDULE(temp_cmd_repeatCb, (void *)((uint32_t)t_ep), seconds);
-                else if (hum_valid()) timerHumEvt = TL_ZB_TIMER_SCHEDULE(hum_cmd_repeatCb, (void *)((uint32_t)h_ep), seconds);
-            }
+             * value stayed inside the hysteresis band. */
+            shared_repeat_resume(t_ep, h_ep, seconds);
         }
 
 //        printf("t_onoff: %d, h_onoff: %d\r\n", common_sw_onoff[t_idx], common_sw_onoff[h_idx]);
