@@ -34,7 +34,7 @@ dependencies are stubbed.
 | `reporting` | `src/zigbee/zcl/zcl_reporting.c` (included as a unit so its statics are reachable) | `tests/mock/zcl_include.h`, scheduler in `reporting_test.c` |
 | `acquisition` | `src/app_sensor.c`, `src/zigbee/zcl/zcl_reporting.c`, `src/sensors/cht8305.c` | `tests/mock/stub.c` |
 | `battery` | `src/app_battery.c` (included; `get_battery_level()` is static) | `tests/battery/mock/` |
-| `sensor` | `src/sensors/cht8305.c` (own device model), `src/app_sensor.c` (I2C model), `src/app_on_off.c` (APS/ZCL command model) | `tests/mock/stub.c` |
+| `sensor` | `src/sensors/cht8305.c` (own device model), `src/app_sensor.c` (I2C and supply model), `src/app_on_off.c` (APS/ZCL command model) | `tests/mock/stub.c` |
 
 Nothing under `src/` was modified. Sources are read only.
 
@@ -147,6 +147,49 @@ instead of returning early when one exists: a timer left over from a channel
 that has since been invalidated is replaced, which is what keeps the command
 consistent after recovery.
 
+## Voltage gate (F03)
+
+The CHT8305 is specified from 2.5 V only: SENSYLINK, *CHT8305 Digital Humidity
+and Temperature Sensor*, Oct. 2017 Rev. 1.1, recommended operating conditions
+`VCC 2.5 .. 5.0 V` (the feature list quotes 2.5 .. 5.5 V; the electrical
+characteristics use 5.0 V as the maximum). `src/app_sensor.c` therefore samples
+the supply once per acquisition, before the sensor is touched, and refuses the
+acquisition below `SENSOR_UNDERVOLTAGE_MV` (2600 mV = datasheet minimum + 100 mV
+of margin). A refusal invalidates at once - the `SENSOR_FAILURE_LIMIT` (3)
+counter stays what it is, an I2C error budget - sets `inited` false so recovery
+starts from one reinitialisation, and returns before any I2C access. Validity
+comes back only above `SENSOR_RECOVERY_MV` (2700 mV, 100 mV of hysteresis) *and*
+only after a successful acquisition; the latch lives in the acquisition state,
+so an oscillating supply cannot re-enable the sensor, and a board that boots
+below the trip point publishes nothing.
+
+The measured quantity is `drv_get_adc_data()`, the same value the battery
+attribute and the SDK's own `BATTERY_SAFETY_THRESHOLD` (2200 mV) protection use.
+On the TLSR8258 that is VBAT mode: `ADC_VREF_1P2V` reference, 14-bit result,
+input pre-scaled by 8, `adc_vol_mv = code * 8 * vref >> 13`, i.e. about 1.2 mV
+per step from 1175 mV nominal, trimmed at boot from the flash calibration. The
+gate costs one ADC sample (about 0.7 ms at the 23 kHz sample rate) per
+acquisition; the main loop already calls the same function every 200 ms.
+
+Not implemented, deliberately:
+
+- the sensor's own supply-voltage register (`0x04`, enabled by `VCCEN` bit 2 of
+  the config register). It would measure the right node, but the public datasheet
+  does not document its scale or accuracy, the current config leaves `VCCEN` at
+  0, and it would add a second measurement path with no demonstrated benefit;
+- `VCCS` (config bit 11), which is a `VCC > 2.8 V` status bit, too coarse and
+  too high to implement a 2.5 V limit.
+
+Tests: `supply_cases()` in `tests/sensor/sensor_test.c`, 15 cases plus four
+BLOCKED rows. The supply is one integer in `tests/mock/stub.c`
+(`g_stub.adc_mv`, 3300 mV by default), counted in `g_stub.n_adc` so a case can
+assert that a refused acquisition costs exactly one sample and no I2C traffic.
+Covered: cold start below the trip point, one mV below/at/above the trip point,
+a drop after a valid acquisition, persistent undervoltage with and without a
+responding device, oscillation between the trip and recovery levels, the
+recovery boundary, failed and successful acquisitions after recovery, offset
+writes while gated, the On/Off hold, and the unchanged I2C failure recovery.
+
 ## Mock limitations
 
 - Reporting: no sleep or poll jitter, no retransmission, no APS fragmentation,
@@ -162,8 +205,10 @@ consistent after recovery.
   two-slot stub the test fills; commands are captured at
   `zcl_onOff_on/off/toggle()`, so no frame, address resolution or timer
   expiry is modelled. `TL_ZB_TIMER_SCHEDULE()` only counts.
-- No ADC or supply model: battery voltage is an input value and the CHT8305
-  2.5 V minimum is not simulated.
+- No ADC model: `drv_get_adc_data()` returns one integer (`g_stub.adc_mv`).
+  The reference, the pre-scaling, the calibration trim, the noise and the drop
+  under load of the real converter are not simulated, so no case in this suite
+  says anything about the accuracy of the gate.
 - Delays are counted, not taken; time in the reporting suite is simulated
   milliseconds, not wall clock.
 
@@ -172,7 +217,10 @@ consistent after recovery.
 | Case | Reason |
 |---|---|
 | how Zigbee2MQTT renders 0x8000/0xFFFF | needs a running coordinator; ZCL defines both as invalid, the converter behaviour is not verifiable here |
-| CHT8305 supply below 2.5 V | no voltage gate exists in the acquisition path; needs bench validation of the sensor |
+| CHT8305 `VCC` versus the node `drv_get_adc_data()` measures | the supply topology is not documented; `VOLTAGE_DETECT_PIN` only names a GPIO, and the 8258 VBAT path cannot be verified without hardware |
+| ADC accuracy on the supply node | the reference is factory-trimmed and the error of the VBAT path is unspecified; needs a calibrated supply sweep |
+| cost of the extra ADC sample | about 0.7 ms and one SAR conversion per acquisition; needs a current measurement |
+| behaviour at a real 2.2 .. 2.5 V supply | needs bench validation of the sensor output and of the MCU protection at `BATTERY_SAFETY_THRESHOLD` |
 | `minInterval` `0xFFFF` with `maxInterval` 0 | normalised by the ZCL parser before the reporting table |
 
 No physical behaviour is claimed anywhere in these tests.

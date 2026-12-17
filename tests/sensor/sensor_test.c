@@ -844,8 +844,6 @@ static void onoff_cases(void)
             g_stub.last_onoff_cmd == ZCL_CMD_ONOFF_ON &&
             g_stub.last_onoff_ep == APP_ENDPOINT1, detail);
 
-    t_blocked("sensor/supply: CHT8305 below its 2.5 V minimum",
-              "no voltage gate exists in the acquisition path; needs bench validation");
     t_blocked("sensor/integration: how Zigbee2MQTT renders 0x8000/0xFFFF",
               "requires a running coordinator; expected per ZCL is 'unknown', "
               "not testable on the host");
@@ -1141,6 +1139,313 @@ static void shared_repeat_chain_cases(void)
     }
 }
 
+/********************************************************************** */
+/* Layer 4: CHT8305 supply gate (F03)                                    */
+/********************************************************************** */
+
+/* Datasheet: SENSYLINK CHT8305, Oct. 2017 Rev. 1.1, recommended operating
+ * conditions, supply voltage 2.5 .. 5.0 V. The gate is experimental: it is
+ * evaluated on drv_get_adc_data(), the board's battery measurement, and neither
+ * the sensor supply topology nor the ADC error is characterised here. */
+
+/* A fresh application state at a given supply level, in mV. */
+static void supply_reset(int mv)
+{
+    app_reset();
+    g_stub.adc_mv = mv;
+}
+
+/* What zcl_setAttrVal() does on the target: the attribute ends up holding the
+ * published value. The stub records the value without an attribute table. */
+static void publish_to_attributes(void)
+{
+    g_zcl_temperatureAttrs.value = (int16_t)g_stub.temp_published;
+    g_zcl_humidityAttrs.value = g_stub.hum_published;
+}
+
+static void supply_cases(void)
+{
+    char name[128];
+    char detail[192];
+
+    /* Startup below the trip point: the driver may answer, but no measurement
+     * is accepted and nothing is published. */
+    supply_reset(SENSOR_UNDERVOLTAGE_MV - 200);
+    sensor_error_t init_status = app_sensor_init();
+    int scans_after_init = g_stub.n_scan;
+    for (int i = 0; i < 3; i++) {
+        app_sensor_measurement();
+    }
+    snprintf(detail, sizeof(detail),
+             "init %d, valid %d, attribute writes %d, scans %d -> %d",
+             init_status, app_sensor_measurement_valid(), g_stub.n_setattr,
+             scans_after_init, g_stub.n_scan);
+    t_check("sensor/supply: startup below the trip point publishes nothing",
+            T_EXPECT_PASS, init_status == SENSOR_OK &&
+            !app_sensor_measurement_valid() && g_stub.n_setattr == 0 &&
+            g_stub.n_scan == scans_after_init, detail);
+
+    /* Immediately below, at and above the trip point, each row starting from a
+     * valid measurement at a healthy supply. The gate opens only above
+     * SENSOR_UNDERVOLTAGE_MV, so the trip value itself is accepted. */
+    {
+        static const struct {
+            const char *label;
+            int mv;
+            int valid;
+        } rows[] = {
+            { "one mV below the trip point invalidates a valid measurement",
+              SENSOR_UNDERVOLTAGE_MV - 1, 0 },
+            { "the trip point itself keeps the measurement valid",
+              SENSOR_UNDERVOLTAGE_MV,     1 },
+            { "one mV above the trip point keeps the measurement valid",
+              SENSOR_UNDERVOLTAGE_MV + 1, 1 },
+        };
+
+        for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+            supply_reset(3300);
+            app_sensor_init();
+            app_sensor_measurement();
+            g_stub.adc_mv = rows[i].mv;
+            app_sensor_measurement();
+
+            snprintf(name, sizeof(name), "sensor/supply: %s", rows[i].label);
+            snprintf(detail, sizeof(detail),
+                     "%d mV: valid %d, writes %d, temperature 0x%04x, humidity 0x%04x",
+                     rows[i].mv, app_sensor_measurement_valid(), g_stub.temp_count,
+                     (u16)g_stub.temp_published, g_stub.hum_published);
+            t_check(name, T_EXPECT_PASS,
+                    app_sensor_measurement_valid() == rows[i].valid &&
+                    g_stub.temp_count == 2 && g_stub.hum_count == 2 &&
+                    (rows[i].valid
+                     ? (g_stub.temp_published == VALID_TEMP &&
+                        g_stub.hum_published == VALID_HUM)
+                     : (g_stub.temp_published == SENSOR_TEMPERATURE_INVALID &&
+                        g_stub.hum_published == SENSOR_HUMIDITY_INVALID)), detail);
+        }
+    }
+
+    /* A drop after a valid acquisition invalidates at once: SENSOR_FAILURE_LIMIT
+     * counts bus errors, not physics, and the sensor is not touched again. */
+    supply_reset(3000);
+    app_sensor_init();
+    app_sensor_measurement();
+    int reads_before = g_stub.n_i2c_read;
+    g_stub.adc_mv = SENSOR_UNDERVOLTAGE_MV - 1;
+    app_sensor_measurement();
+    snprintf(detail, sizeof(detail),
+             "valid %d, temperature 0x%04x, humidity 0x%04x, I2C reads %d -> %d",
+             app_sensor_measurement_valid(), (u16)g_stub.temp_published,
+             g_stub.hum_published, reads_before, g_stub.n_i2c_read);
+    t_check("sensor/supply: a drop after a valid acquisition invalidates immediately",
+            T_EXPECT_PASS, !app_sensor_measurement_valid() && g_stub.temp_count == 2 &&
+            g_stub.temp_published == SENSOR_TEMPERATURE_INVALID &&
+            g_stub.hum_published == SENSOR_HUMIDITY_INVALID &&
+            g_stub.n_i2c_read == reads_before, detail);
+
+    /* Persistent undervoltage: one ADC sample per acquisition, no I2C traffic,
+     * no repeated initialisation, no further publication. */
+    {
+        int scans = g_stub.n_scan;
+        int reads = g_stub.n_i2c_read;
+        int writes = g_stub.temp_count;
+        int adc = g_stub.n_adc;
+
+        for (int i = 0; i < 10; i++) {
+            app_sensor_measurement();
+        }
+        snprintf(detail, sizeof(detail),
+                 "10 acquisitions: ADC %d -> %d, scans +%d, I2C reads +%d, writes +%d",
+                 adc, g_stub.n_adc, g_stub.n_scan - scans, g_stub.n_i2c_read - reads,
+                 g_stub.temp_count - writes);
+        t_check("sensor/supply: persistent undervoltage costs one ADC sample per acquisition",
+                T_EXPECT_PASS, g_stub.n_adc == adc + 10 && g_stub.n_scan == scans &&
+                g_stub.n_i2c_read == reads && g_stub.temp_count == writes, detail);
+    }
+
+    /* Same with no device at all: initialisation must not be attempted while
+     * the gate is closed, not even once. */
+    supply_reset(SENSOR_UNDERVOLTAGE_MV - 200);
+    g_stub.present = 0;
+    for (int i = 0; i < 5; i++) {
+        app_sensor_measurement();
+    }
+    snprintf(detail, sizeof(detail),
+             "5 acquisitions: %d scans, %d reads, %d attribute writes, valid %d",
+             g_stub.n_scan, g_stub.n_i2c_read, g_stub.n_setattr,
+             app_sensor_measurement_valid());
+    t_check("sensor/supply: no initialisation is attempted while the gate is closed",
+            T_EXPECT_PASS, g_stub.n_scan == 0 && g_stub.n_i2c_read == 0 &&
+            g_stub.n_setattr == 0 && !app_sensor_measurement_valid(), detail);
+
+    /* Oscillation around the trip point: the latch holds, so the measurement
+     * stays invalid until SENSOR_RECOVERY_MV and only one invalidation happens. */
+    supply_reset(3000);
+    app_sensor_init();
+    app_sensor_measurement();
+    {
+        static const int oscillation[] = { 2550, 2650, 2599, 2699, 2400, 2650 };
+        int refused = 0;
+
+        for (unsigned i = 0; i < sizeof(oscillation) / sizeof(oscillation[0]); i++) {
+            g_stub.adc_mv = oscillation[i];
+            app_sensor_measurement();
+            if (!app_sensor_measurement_valid()) refused++;
+        }
+        snprintf(detail, sizeof(detail),
+                 "%u samples between 2400 and 2699 mV: %d refused, writes %d, valid %d",
+                 (unsigned)(sizeof(oscillation) / sizeof(oscillation[0])), refused,
+                 g_stub.temp_count, app_sensor_measurement_valid());
+        t_check("sensor/supply: oscillation around the trip point stays latched",
+                T_EXPECT_PASS, refused == 6 && g_stub.temp_count == 2 &&
+                !app_sensor_measurement_valid(), detail);
+    }
+
+    /* Recovery boundary, continuing from the latched state above. */
+    reads_before = g_stub.n_i2c_read;
+    g_stub.adc_mv = SENSOR_RECOVERY_MV - 1;
+    app_sensor_measurement();
+    snprintf(detail, sizeof(detail), "%d mV: valid %d, I2C reads %d -> %d",
+             SENSOR_RECOVERY_MV - 1, app_sensor_measurement_valid(), reads_before,
+             g_stub.n_i2c_read);
+    t_check("sensor/supply: one mV below the recovery level stays invalid",
+            T_EXPECT_PASS, !app_sensor_measurement_valid() &&
+            g_stub.n_i2c_read == reads_before, detail);
+
+    reads_before = g_stub.n_i2c_read;
+    g_stub.adc_mv = SENSOR_RECOVERY_MV;
+    app_sensor_measurement();
+    snprintf(detail, sizeof(detail), "%d mV: valid %d, reads +%d, temperature %d",
+             SENSOR_RECOVERY_MV, app_sensor_measurement_valid(),
+             g_stub.n_i2c_read - reads_before, g_stub.temp_published);
+    t_check("sensor/supply: recovery reinitialises once and republishes a valid value",
+            T_EXPECT_PASS, app_sensor_measurement_valid() &&
+            g_stub.n_i2c_read > reads_before && g_stub.temp_count == 3 &&
+            g_stub.temp_published == VALID_TEMP && g_stub.hum_published == VALID_HUM,
+            detail);
+
+    /* Voltage recovery alone is not enough: a failed acquisition keeps the
+     * measurement invalid, and a later success restores it. */
+    supply_reset(3000);
+    app_sensor_init();
+    app_sensor_measurement();
+    g_stub.adc_mv = 2400;
+    app_sensor_measurement();
+    g_stub.adc_mv = 2800;
+    g_stub.read_fail_budget = 1000;
+    int writes_before = g_stub.temp_count;
+    for (int i = 0; i < 5; i++) {
+        app_sensor_measurement();
+    }
+    snprintf(detail, sizeof(detail), "5 failed acquisitions after recovery: valid %d, writes +%d",
+             app_sensor_measurement_valid(), g_stub.temp_count - writes_before);
+    t_check("sensor/supply: a failed acquisition after recovery keeps the measurement invalid",
+            T_EXPECT_PASS, !app_sensor_measurement_valid() &&
+            g_stub.temp_count == writes_before, detail);
+
+    g_stub.read_fail_budget = 0;
+    app_sensor_measurement();
+    snprintf(detail, sizeof(detail), "after the bus answers: valid %d, writes +%d, temperature %d",
+             app_sensor_measurement_valid(), g_stub.temp_count - writes_before,
+             g_stub.temp_published);
+    t_check("sensor/supply: a successful acquisition after recovery restores validity",
+            T_EXPECT_PASS, app_sensor_measurement_valid() &&
+            g_stub.temp_count == writes_before + 1 &&
+            g_stub.temp_published == VALID_TEMP, detail);
+
+    /* Retained raw values must not be republished through an offset write while
+     * the supply is low. */
+    supply_reset(3000);
+    app_sensor_init();
+    app_sensor_measurement();
+    g_stub.adc_mv = SENSOR_UNDERVOLTAGE_MV - 1;
+    app_sensor_measurement();
+    writes_before = g_stub.temp_count;
+    config.temperature_offset = 100;
+    app_sensor_set_temperature();
+    config.humidity_offset = 100;
+    app_sensor_set_humidity();
+    app_sensor_measurement();
+    app_sensor_set_temperature();
+    snprintf(detail, sizeof(detail),
+             "offset +1.00 C: writes %d -> %d, temperature 0x%04x",
+             writes_before, g_stub.temp_count, (u16)g_stub.temp_published);
+    t_check("sensor/supply: an offset change cannot republish values retained below the trip point",
+            T_EXPECT_PASS, g_stub.temp_count == writes_before &&
+            g_stub.hum_count == writes_before &&
+            g_stub.temp_published == SENSOR_TEMPERATURE_INVALID, detail);
+
+    /* The invalid measurement reaches the ZCL attributes, so the autonomous
+     * control has to hold its state and drop the repeat command. */
+    {
+        onoff_reset();
+        onoff_bind(APP_ENDPOINT1);
+        g_stub.one_device = 1;
+        config.temperature_onoff = 1;
+        config.repeat_cmd = 1;
+        g_zcl_temperatureAttrs.temperature_onoff_high = 2500;
+        g_zcl_onOffSwitchCfgAttrs[0].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+
+        g_stub.adc_mv = 3000;
+        app_sensor_init();
+        app_sensor_measurement();
+        publish_to_attributes();
+        proc_temp_hum_onoff();
+        int commands = g_stub.n_onoff_cmd;
+        int posts = g_stub.n_timer_post;
+        int cancels = g_stub.n_timer_cancel;
+
+        g_stub.adc_mv = 2400;
+        app_sensor_measurement();
+        publish_to_attributes();
+        proc_temp_hum_onoff();
+        repeat_result_t r = run_repeat();
+
+        snprintf(detail, sizeof(detail),
+                 "armed %d, commands %d, cancelled %d -> %d, attributes 0x%04x/0x%04x",
+                 posts, g_stub.n_onoff_cmd, cancels, g_stub.n_timer_cancel,
+                 (u16)g_zcl_temperatureAttrs.value, g_zcl_humidityAttrs.value);
+        t_check("sensor/supply: undervoltage stops the control command and its repeat",
+                T_EXPECT_PASS, posts == 1 && commands == 1 &&
+                g_zcl_temperatureAttrs.value == SENSOR_TEMPERATURE_INVALID &&
+                g_zcl_humidityAttrs.value == SENSOR_HUMIDITY_INVALID &&
+                g_stub.n_onoff_cmd == commands && g_stub.n_timer_cancel == cancels + 1 &&
+                r.armed == 0 && r.commands == 0, detail);
+    }
+
+    /* Control: the I2C failure path is unchanged at a healthy supply, so the
+     * gate did not take over the recovery mechanism. */
+    supply_reset(3000);
+    app_sensor_init();
+    app_sensor_measurement();
+    invalidate();
+    int writes_after_limit = g_stub.temp_count;
+    app_sensor_measurement();
+    snprintf(detail, sizeof(detail),
+             "three I2C failures then a success: valid %d, writes %d -> %d",
+             app_sensor_measurement_valid(), writes_after_limit, g_stub.temp_count);
+    t_check("sensor/supply: I2C failure and recovery are unchanged at a healthy supply",
+            T_EXPECT_PASS, writes_after_limit == 2 &&
+            app_sensor_measurement_valid() && g_stub.temp_count == 3 &&
+            g_stub.temp_published == VALID_TEMP, detail);
+
+    /* Not decidable on the host. The gate is experimental until these are
+     * measured: it assumes the sensor is powered from the node drv_get_adc_data()
+     * monitors and that this ADC is accurate enough to place a 2.5 V limit. */
+    t_blocked("sensor/supply: CHT8305 VCC versus the node the ADC measures",
+              "supply topology is not documented; VOLTAGE_DETECT_PIN only names "
+              "a GPIO, and the 8258 VBAT path cannot be verified without hardware");
+    t_blocked("sensor/supply: ADC accuracy on the supply node",
+              "the reference is factory-trimmed and the error of the VBAT path is "
+              "unspecified; needs a calibrated supply sweep");
+    t_blocked("sensor/supply: cost of the extra ADC sample",
+              "about 0.7 ms and one SAR conversion per acquisition; needs a current "
+              "measurement to state the consumption");
+    t_blocked("sensor/supply: behaviour at a real 2.2 .. 2.5 V supply",
+              "needs bench validation of the sensor output and of the MCU protection "
+              "at BATTERY_SAFETY_THRESHOLD");
+}
+
 int main(void)
 {
     driver_cases();
@@ -1150,6 +1455,7 @@ int main(void)
     shared_recovery_cases();
     shared_demand_transition_cases();
     shared_repeat_chain_cases();
+    supply_cases();
 
     return t_finish("sensor");
 }

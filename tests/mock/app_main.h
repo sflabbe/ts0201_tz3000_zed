@@ -108,4 +108,7 @@ extern u8 reg_i2c_status;
 #define FLD_I2C_NAK                 0x04        /* tl_zigbee_sdk/platform/chip_8258/register.h:50 */
 status_t zcl_setAttrVal(u8 endpoint, u16 clusterId, u16 attrId, u8 *val);
 
+/* tl_zigbee_sdk/proj/drivers/drv_adc.h:35; the supply model is in stub.c. */
+u16     drv_get_adc_data(void);
+
 #endif /* TESTS_MOCK_APP_MAIN_H */

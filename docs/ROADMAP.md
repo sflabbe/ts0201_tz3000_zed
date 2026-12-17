@@ -9,7 +9,7 @@ infrastructure.
 | F00 | Reproducible baseline build | **Done** | Documented, pinned build environment for the unmodified upstream firmware; toolchain provenance; reference comparison; difference classification; OTA format documentation; verification that the original Windows TC32 `1.3` package reproduces the release byte for byte. No firmware change. |
 | F01 | Regression test infrastructure | **Done** | Host-side tests for pure logic, golden-image comparison, CI entry point that builds board 0x15 and checks hashes. Requires the toolchain decision from F00 first. |
 | F02 | I2C recovery and measurement validity | **Done** | Bus recovery (clock stretching, stuck SDA), timeout handling, rejecting physically impossible measurements at the driver boundary. |
-| F03 | Voltage safety | Not started | Battery/voltage measurement validity: ADC reference handling, plausibility gating, low-voltage behavior. |
+| F03 | Voltage safety | **Done** | Battery/voltage measurement validity: ADC reference handling, plausibility gating, low-voltage behavior. |
 | F04 | Reporting correctness | Not started | Zigbee attribute/reporting conformance: min/max intervals, reportable change, configurable-report handling, no duplicate or stale reports. |
 | F05 | Independent acquisition | Not started | Decouple measurement cadence from reporting cadence; sampling schedule independent of network activity. |
 | F06 | Battery estimation | Not started | Model-based battery percentage instead of linear mapping; document the curve and its assumptions. |
@@ -73,6 +73,37 @@ infrastructure.
   transitions between the nine demand states are pinned.
 - Not done: I2C bus recovery and plausibility filtering of physically impossible
   values - no demonstrated failure required them.
+
+## F03 - what was delivered
+
+- Datasheet reference: SENSYLINK *CHT8305 Digital Humidity and Temperature
+  Sensor*, Oct. 2017 Rev. 1.1 - recommended operating conditions `VCC 2.5 ..
+  5.0 V`, electrical characteristics `2.5 / 5.0 V` min/max, feature list
+  `2.5 .. 5.5 V`. The 2.5 V minimum is confirmed by both tables.
+- Measured quantity: `drv_get_adc_data()`, the value the battery attribute and
+  the SDK's `BATTERY_SAFETY_THRESHOLD` (2200 mV) protection already use. On the
+  TLSR8258 that is VBAT mode with `ADC_VREF_1P2V`, 14 bits, an input pre-scaler
+  of 8 and about 1.2 mV per step; the reference is trimmed at boot from flash.
+- Gate: one sample per acquisition, before the sensor is touched. Refused below
+  2600 mV (datasheet minimum + 100 mV of margin), restored only above 2700 mV
+  and only after a successful acquisition. A refusal invalidates at once
+  instead of waiting for `SENSOR_FAILURE_LIMIT`, keeps the I2C error counter
+  free, and returns before any initialisation, so a persistent undervoltage
+  costs one ADC sample per acquisition and no I2C traffic. The latch lives in
+  the acquisition state, so an oscillating supply cannot re-enable the sensor.
+- Not implemented: the sensor's own supply register (`0x04`, `VCCEN`) - the
+  published scale and accuracy are not documented and the current config leaves
+  it disabled; `VCCS` is a coarse `VCC > 2.8 V` status bit. No second voltage
+  measurement path without a demonstrated benefit.
+- Preserved: the F02 validity/failure mechanism, the offset-write freshness
+  rule, the autonomous On/Off hold and repeat logic, and the MCU protection.
+  Battery percentage estimation is untouched.
+- Experimental until measured: the sensor supply topology, the ADC error, the
+  consumption of the extra sample and the behaviour at a real 2.2 .. 2.5 V
+  supply are BLOCKED. The gate assumes the sensor is fed from the node the ADC
+  monitors; the firmware adds 80 bytes (155,300 -> 155,380).
+- Host suite: 218 cases, 200 pass, 12 known reporting/battery defects, 6
+  blocked, no unexpected result. 15 new supply cases in `supply_cases()`.
 
 ## Gates for later phases
 

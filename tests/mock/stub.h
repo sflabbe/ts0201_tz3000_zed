@@ -38,6 +38,12 @@ typedef struct {
 
     int binding;                 /* result of zb_bindingTblSearched() */
 
+    /* Supply model: the value drv_get_adc_data() returns, in mV. The ADC
+     * itself (reference, pre-scaling, conversion) is SDK code and is not
+     * modelled; see tests/README.md. */
+    int adc_mv;
+    int n_adc;                   /* drv_get_adc_data() calls */
+
     /* Autonomous On/Off control (src/app_on_off.c). */
     int one_device;              /* result of onoff_get_one_device()          */
     int bind_idle;               /* result of app_edle_bind_tbl()             */

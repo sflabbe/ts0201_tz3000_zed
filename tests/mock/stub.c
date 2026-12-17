@@ -35,6 +35,7 @@ void stub_reset(void)
     g_stub.raw_hum   = 0x8000;
     g_stub.send_status = 0;     /* ZCL_STA_SUCCESS */
     g_stub.binding = 1;
+    g_stub.adc_mv  = 3300;      /* a healthy supply: above every gate level */
 
     /* Power-on attribute values, as in src/app_endpoint_cfg.c:249-307 and
      * src/zigbee/zcl/zcl_onoffSwitchCfg.c. */
@@ -162,6 +163,13 @@ void sleep_ms(uint32_t ms)
 {
     (void)ms;
     g_stub.n_delay++;
+}
+
+/* ------------------------------------------------------------- supply model */
+u16 drv_get_adc_data(void)
+{
+    g_stub.n_adc++;
+    return (u16)g_stub.adc_mv;
 }
 
 void drv_wd_clear(void)

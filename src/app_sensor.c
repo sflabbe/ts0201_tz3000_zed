@@ -7,6 +7,7 @@ typedef struct {
     void    (*set_humidity)();
     bool    inited;
     bool    valid;              /* a valid measurement is available        */
+    bool    undervoltage;       /* the supply is below the sensor minimum  */
     uint8_t failures;           /* consecutive failed acquisitions         */
     int16_t temperature;
     int16_t humidity;
@@ -597,7 +598,42 @@ static void app_sensor_invalidate() {
                    ZCL_RELATIVE_HUMIDITY_MEASUREMENT_ATTRID_MEASUREDVALUE, (uint8_t*)&humidity);
 }
 
+#if (SENSOR_USED == SENSOR_CHT8305)
+/* One ADC sample per acquisition, from the measurement the battery attribute
+ * and the SDK's own 2.2 V protection already use. The latch outlives the
+ * acquisition, so the sensor is not touched again until the supply has
+ * recovered: no I2C traffic, no initialisation, no publication. */
+static bool app_sensor_supply_available() {
+    uint16_t mv = drv_get_adc_data();
+
+    if (sensor.undervoltage) {
+        if (mv < SENSOR_RECOVERY_MV) return false;
+        sensor.undervoltage = false;
+    } else if (mv < SENSOR_UNDERVOLTAGE_MV) {
+        sensor.undervoltage = true;
+    }
+
+    return !sensor.undervoltage;
+}
+#endif
+
 void app_sensor_measurement() {
+#if (SENSOR_USED == SENSOR_CHT8305)
+    if (!app_sensor_supply_available()) {
+        /* Below the specified supply a reading is not a measurement, whatever
+         * the bus says: drop it at once instead of counting I2C failures, and
+         * leave the driver to be reinitialised after recovery, never while
+         * gated. */
+        sensor.failures = 0;
+        sensor.inited = false;
+        if (sensor.valid) {
+            sensor.valid = false;
+            app_sensor_invalidate();
+        }
+        return;
+    }
+#endif
+
     if (!sensor.inited) {
         if (app_sensor_init() != SENSOR_OK) return;
     }
