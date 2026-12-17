@@ -8,19 +8,20 @@ Execution order: one authorised deviation is on record. The orchestrator moved F
 (battery estimation) ahead of F04 (reporting correctness) so that the battery
 attribute would stop being misreported before the reporting work began. F04 resumed
 after F06.1 was accepted. The deviation changed the order only: no phase gained or
-lost scope, and F05 and F07 keep their original scope and status. F06 returns to its
-normal place in the sequence, and F04 continues into F04.1.
+lost scope, and F05 and F07 keep their original scope and conditional status (see
+the assessment at the end of this file). F06 returns to its normal place in the
+sequence, and F04 continues into F04.1.
 
 | Phase | Title | Status | Scope |
 |---|---|---|---|
 | F00 | Reproducible baseline build | **Done** | Documented, pinned build environment for the unmodified upstream firmware; toolchain provenance; reference comparison; difference classification; OTA format documentation; verification that the original Windows TC32 `1.3` package reproduces the release byte for byte. No firmware change. |
 | F01 | Regression test infrastructure | **Done** | Host-side tests for pure logic, golden-image comparison, CI entry point that builds board 0x15 and checks hashes. Requires the toolchain decision from F00 first. |
-| F02 | I2C recovery and measurement validity | **Done** | Bus recovery (clock stretching, stuck SDA), timeout handling, rejecting physically impossible measurements at the driver boundary. |
+| F02 | I2C recovery and measurement validity | **Implementation accepted — hardware validation pending** | Bus recovery (clock stretching, stuck SDA), timeout handling, rejecting physically impossible measurements at the driver boundary. |
 | F03 | Voltage safety | **Implementation accepted — hardware validation pending** | Battery/voltage measurement validity: ADC reference handling, plausibility gating, low-voltage behavior. |
-| F04 | Reporting correctness | **F04.2 implemented — review pending** | Zigbee attribute/reporting conformance: min/max intervals, reportable change, configurable-report handling, no duplicate or stale reports. |
-| F05 | Independent acquisition | Not started | Decouple measurement cadence from reporting cadence; sampling schedule independent of network activity. |
+| F04 | Reporting correctness | **Implementation accepted — hardware validation pending** | Zigbee attribute/reporting conformance: min/max intervals, reportable change, configurable-report handling, no duplicate or stale reports. |
+| F05 | Independent acquisition | **Conditional — assessed, not implemented (SKIP)** | Decouple measurement cadence from reporting cadence; sampling schedule independent of network activity. |
 | F06 | Battery estimation | **Implementation accepted** | Arithmetic correction of the battery percentage mapping: exact scaling of the declared voltage window, saturation, and the curve with its assumptions documented. Chemistry-specific estimation is deferred and is not part of this phase. |
-| F07 | Measurement diagnostics | Not started | Counters/hooks for measurement errors, I2C failures, resets; observable without a UART build. |
+| F07 | Measurement diagnostics | **Conditional — assessed, not implemented (DEFER)** | Counters/hooks for measurement errors, I2C failures, resets; observable without a UART build. |
 | F08 | Hardware validation and OTA | Not started | Bench validation against physical sensors, power measurements, OTA round-trip on real hardware, release packaging. Includes the reporting-threshold evaluation handed over by F04 (`docs/REPORTING.md` section 10, row 8): whether the deployed reportable change should stay, decided from the real noise floor and airtime cost. |
 
 ## F00 - what was delivered
@@ -80,6 +81,12 @@ normal place in the sequence, and F04 continues into F04.1.
   transitions between the nine demand states are pinned.
 - Not done: I2C bus recovery and plausibility filtering of physically impossible
   values - no demonstrated failure required them.
+- Status: implementation accepted; **hardware validation pending**. Neither the
+  invalid-value transitions nor a real failed acquisition has ever been observed
+  on hardware: the failure path is exercised only by the stubbed mock
+  (`tests/README.md`, `BLOCKED`) and the measurement is row 7 of
+  `docs/REPORTING.md` section 10, run with the supply sweep in
+  `docs/VALIDATION.md`.
 
 ## F03 - what was delivered
 
@@ -265,7 +272,13 @@ added test group, no architectural change.
   change should be raised is handed to F08 as a bench measurement, because the
   threshold sits at or below the sensor noise floor and that is a deployment
   decision, not a reporting defect.
-- Not started: F05, F07, F08. Nothing flashed, staged, committed or pushed.
+- Not started at the time: F05, F07, F08. Nothing flashed, staged, committed or
+  pushed.
+- **Status: implementation accepted** on the independent verification - 245
+  cases (238 pass, 0 `XFAIL`, 7 `BLOCKED`), published artifact verification
+  passes, 24 hour profile reproducible. **Hardware validation pending**, rows 1
+  to 8 of `docs/REPORTING.md` section 10. F05 and F07 remain conditional; the
+  assessment and recommendation follow the F06 section.
 
 ## F06 - what was delivered
 
@@ -297,6 +310,116 @@ added test group, no architectural change.
   decision.
 - The authorised execution-order deviation is recorded at the top of this file.
   F05 and F07 keep their original scope and status.
+
+## F05 and F07 - conditional assessment
+
+Read-only assessment. No firmware, test, attribute, converter or configuration
+change; nothing flashed, staged, committed or pushed. Both phases keep their
+conditional status: **F05 is recommended for `SKIP`, F07 for `DEFER`**, and
+neither is implemented or authorised. Evidence: `app_sensor_get_period()`
+(`src/app_sensor.c:685-731`), the acquisition call in `app_task()`
+(`src/app_main.c:196-202`), the poll-rate coupling
+(`src/app_utility.c:76-93`, `POLL_RATE` 1 s), `src/include/app_cfg.h:44-47`,
+`tests/acquisition/acquisition_test.c` (the pinned contract), and
+`docs/REPORTING.md` sections 2.8, 5, 9.3-9.5 and 10. The numbers below are the
+documented profile, not new measurements.
+
+### What the acquisition path actually does
+
+- The cadence is **derived from the reporting table**, not configured: the
+  smallest `minInterval` of the temperature and humidity entries, `maxInterval`
+  when `minInterval` is 0 or `maxInterval` is `0xFFFF`, the configured
+  `read_interval` (default 10 s) when no bound entry yields a usable value or
+  the result exceeds 600 s, and the arm threshold is 95 % of it.
+- Sampling runs inside the main loop with no timer of its own, only while the
+  node is joined, once after any sleep however long it lasted, and it also sets
+  the Zigbee poll rate to the same period.
+- Deployed 10/300/5 profile: temperature 10 s / 300 s / change 5, humidity
+  30 s / 300 s / change 100, read interval 10 s. Acquisition therefore follows
+  the **temperature** minimum: 9.5 s, about 9,100 samples a day feeding 288
+  reports per attribute and 576 commands a day. Roughly 94 % of acquisitions
+  cannot produce a transmission, because `minInterval` 10 s forbids it.
+
+### F05 - limitations that remain after F04
+
+| # | Limitation | Consequence |
+|---|---|---|
+| 1 | Cadence follows the coordinator's `minInterval` | sampling is already faster than any report the protocol allows; the latency floor is the minimum interval, not the sample rate |
+| 2 | `minInterval` 0 selects `maxInterval` | a coordinator asking for immediate change reports gets 300 s sampling - the inversion in `docs/REPORTING.md` 2.8, pinned by the acquisition suite |
+| 3 | One cluster configured forces the 10 s fallback | the other cluster's configured period is ignored |
+| 4 | The last matching entry wins per cluster | two temperature entries on different endpoints select the last, not the smallest |
+| 5 | No sampling while unjoined, no catch-up after sleep | nothing to report while unjoined, one sample after a rejoin, no burst |
+| 6 | `read_interval` (`0xF000`, 5..600 s) is only a fallback | the user-visible "Sensors reading period" control is inert with the deployed configuration |
+| 7 | The acquisition period also sets the poll rate | the radio polls every 10 s because the sensor samples every 9.5 s |
+
+Assessment against the three possible benefits:
+
+- **Latency: not demonstrable.** A report cannot precede its `minInterval`, so
+  sampling faster than 10 s buys nothing in the deployed profile. A gain exists
+  only where `minInterval` is much larger than the read interval - at 300 s the
+  detection delay could fall from up to 300 s to under 10 s - at 30x the
+  acquisitions and 30x the poll rate, in a configuration that is not deployed
+  and that the coordinator is entitled to choose.
+- **Reliability: no failure traced to the coupling.** F02, F03 and F04 own the
+  failure modes; the acquisition suite pins the derivation, including the
+  fallbacks, and nothing in the suite or the profile attributes a lost or stale
+  measurement to the coupling.
+- **Energy: the coupling is not the problem.** Item 7 is the only energy-relevant
+  part and it is a measurement question - the cost of one sample is a `BLOCKED`
+  row - not a scheduling gap. Decoupling to sample *more* often spends energy;
+  decoupling to sample *less* often degrades change detection. No saving is
+  measured or implied.
+
+Items 2, 3 and 4 are **derivation defects, not architecture**: each is a
+targeted correction in `app_sensor_get_period()`. If a deployment ever needs
+them, that correction should be scoped on its own, and it is not what F05
+describes.
+
+**Recommendation: `SKIP`.** "Sampling independent of the reporting configuration
+and of network activity" is an architectural preference. The requirement it
+would serve - a fresh measurement and change detection at the configured
+intervals - is already met, and the coordinator's configuration being
+authoritative is the correct precedence. Reopen only with a deployment that uses
+`minInterval` 0 or a single configured cluster (items 2 and 3), or with a
+measured sampling-energy problem.
+
+### F07 - the four items, separately
+
+| Item | Available today | Verdict |
+|---|---|---|
+| Successful acquisition counter | not in the firmware; success is visible only as the absence of invalidation; about 9,100 increments a day | **SKIP** - a value that changes every acquisition defeats the 100 ms batching and reports at `minInterval`: about +8,640 commands a day against the current 576, which on the F04.1 model adds roughly 8,640 timer expiries to the 10,823 of the constant case. Nothing in Home Assistant consumes per-sample counts |
+| Measurement age | no wall clock: no Time cluster, `clock_time()` is uptime only. Age is derivable centrally from the 300 s heartbeat, Z2M `last_seen` and HA `last_updated` / `last_changed` | **SKIP** - central age differs from firmware age only by the sample age (<= 9.5 s) against a 300 s heartbeat, and as a reported value it changes every sample with the same cost as the counter |
+| Validity and fault status | delivered by F02: `0x8000` / `0xFFFF` on the standard attributes after `SENSOR_FAILURE_LIMIT` failures, recovery through reinitialisation, battery voltage as its own attribute | **No work** - the information is on the wire. The remaining gap is presentation: whether zigbee-herdsman-converters renders the ZCL invalid values as unavailable is unverified and is the `BLOCKED` row in `tests/README.md`. That is a converter change, not firmware, and it is not authorised here |
+| Detailed error counters | nothing persistent: `sensor.failures` is consecutive-only and cleared on success or invalidation. Debug builds already print every cause per failure (`sensor_error_codes_print_result`) | **DEFER** - the only item with information available nowhere else: cause attribution and the failure *rate* in the field, since one or two failed acquisitions are currently invisible. Cheap while healthy (change-driven, no reports), but it needs attribute IDs (`0xF00A..`), attribute-table entries, a converter entry, and - to survive a power cycle - an NV item, which trips gate 3 |
+
+Two further points:
+
+- **Unchanged temperature is not evidence of failure** and is not a reason for
+  diagnostics. ZCL requires periodic reports carrying an unchanged value
+  (`docs/REPORTING.md` 1.6), F04.1 and F04.2 restored exactly that behaviour, and
+  failure is signalled by the invalid values instead. A diagnostic design
+  premised on "unchanged = broken" would solve a problem the device does not
+  have, and would duplicate `last_seen`.
+- **Compatibility and payload.** Extra attributes are backward compatible in ZCL
+  (an uninterested coordinator never reads them), but each reported record adds
+  3 bytes of attribute-id and type header, each entry consumes one of the 8
+  table slots (4 used) and one timer, and the shipped converter declares no
+  diagnostic attribute: neither Home Assistant nor Equinox would see anything
+  without a converter change.
+
+**Recommendation: `DEFER`, narrowed to the failure counter.** Items 1 and 2 are
+`SKIP`, item 3 is already delivered; only a field failure counter is potentially
+useful, and whether failed acquisitions occur at all is precisely what F08
+measures. If the bench shows none, that item becomes `SKIP` as well.
+
+### Status
+
+- F02 and F04: implementation accepted, hardware validation pending.
+- F05: conditional, assessed, **`SKIP`**, not implemented.
+- F07: conditional, assessed, **`DEFER`** (failure counter only), not implemented.
+- Nothing in F05 or F07 is authorised before the F08 hardware results, and no
+  code, test, attribute, converter or configuration change follows from this
+  assessment. Awaiting orchestrator review.
 
 ## Gates for later phases
 
