@@ -28,7 +28,8 @@ it in Git Bash, not in WSL. The toolchain is not redistributed by this repositor
 ## 2. Build
 
 ```sh
-./scripts/build.sh
+./scripts/build.sh             # build into out/artifacts/
+./scripts/build.sh --baseline  # build, then compare with the published hashes
 ```
 
 That drives the unmodified upstream makefile with the MSYS make from the toolchain
@@ -39,26 +40,27 @@ make clean
 make PROJECT_NAME="ts0201_tz3000_0x15_zed" \
      PROJECT_DEF="-DBOARD=BOARD_HXDZ_ZBWSD_V02" \
      DEBUG="-DUART_PRINTF_MODE=OFF" \
+     BIN_PATH=out/artifacts \
      COMPILE_PREFIX=<prefix>/tc32/bin/tc32 \
      ZCL_VERSION_FILE="'2','0','2','6','0','7','1','1'"
 ```
 
-`ZCL_VERSION_FILE` sets `BUILD_DATE` explicitly because the upstream git derivation
-is broken (`docs/BASELINE.md`). The script also exposes the host Python as
-`python3` (the makefile runs `tools/tl_check_fw.py` and `tools/zigbee_ota.py`) and
-puts `tc32/bin` on `PATH`, where `cc1.exe` finds its DLLs.
-
-Do not run `make clean-bin`: it deletes the published binaries of every board.
+`BIN_PATH` redirects the firmware and both OTA images to `out/artifacts/`, so `bin/`
+stays read-only reference data. `ZCL_VERSION_FILE` sets `BUILD_DATE` explicitly
+because the upstream git derivation is broken (`docs/BASELINE.md`). The script also
+exposes the host Python as `python3` (the makefile runs `tools/tl_check_fw.py` and
+`tools/zigbee_ota.py`) and puts `tc32/bin` on `PATH`, where `cc1.exe` finds its DLLs.
 
 ## 3. Verify
 
 ```sh
-./scripts/build.sh --verify
+./scripts/build.sh --baseline   # generated artifacts in out/artifacts/ vs baseline
+./scripts/build.sh --verify     # published artifacts in bin/, no build
 ```
 
-Compares `bin/ts0201_tz3000_0x15_zed_last_version.bin` and both OTA images against
-the recorded SHA-256 values (plus the firmware SHA-1) and prints `result: PASS|FAIL`.
-It needs only coreutils, so Linux or WSL CI can verify artifacts without a
+Both compare the firmware and both OTA images against the recorded SHA-256 values
+(plus the firmware SHA-1) and print `result: PASS|FAIL`. `--verify` needs only
+coreutils, so Linux or WSL CI can check the reference artifacts without a
 cross-compiler.
 
 ## 4. Production settings (board 0x15)

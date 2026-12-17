@@ -25,8 +25,9 @@ Windows is the canonical environment (it reproduces the published artifacts):
 
 ```sh
 ./scripts/install-tc32.sh      # once: Telink TC32 1.3, checksum-verified
-./scripts/build.sh             # build board 0x15 and verify against bin/
-./scripts/build.sh --verify    # verification only, no toolchain needed
+./scripts/build.sh             # build board 0x15 into out/artifacts/
+./scripts/build.sh --baseline  # build and compare with the published hashes
+./scripts/build.sh --verify    # verify bin/ only, no toolchain needed
 ```
 
 Details in `docs/BUILD.md`; expected hashes and limitations in `docs/BASELINE.md`.
@@ -39,7 +40,7 @@ Details in `docs/BUILD.md`; expected hashes and limitations in `docs/BASELINE.md
 | `src/` | application code; `src/common/board_*.h` holds board identity and pins |
 | `tl_zigbee_sdk/` | vendored Telink Zigbee SDK 3.7.2.0 |
 | `tools/` | firmware post-processing and flashing scripts |
-| `bin/` | published release binaries and OTA images, do not edit |
+| `bin/` | published release binaries and OTA images; read-only reference data |
 | `docs/` | `BUILD.md`, `BASELINE.md`, `ROADMAP.md` |
 | `scripts/` | toolchain install, build and verification |
 
