@@ -360,3 +360,12 @@ u8 ev_timer_taskCancel(ev_timer_event_t **evt)
 
     return 0;
 }
+
+ev_timer_event_t *stub_timer_entry(int index)
+{
+    if (index < 0 || index >= STUB_TIMER_POOL) {
+        return NULL;
+    }
+
+    return &timer_pool[index];
+}

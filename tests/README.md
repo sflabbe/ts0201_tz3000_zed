@@ -109,6 +109,21 @@ different published value is not proof of invalidation. The three F01 XFAILs
 in this suite are now PASS cases for invalidation, bounded recovery and
 On/Off gating; the reporting and battery XFAILs are untouched.
 
+The freshness rule also covers the interval below the failure limit: a value
+retained across one or two failed acquisitions is still `valid`, but the
+offset paths refuse to publish it, so an offset change cannot turn a stale
+reading into a fresh report.
+
+Repeat commands (F02.1): `stub_timer_entry()` exposes an armed timer, so the
+tests execute the real repeat callback instead of trusting a post counter. A
+callback invoked with an invalid attribute returns -1 and sends nothing. In
+one-device mode `procTempHumOnOff()` owns the scheduling, so the tests check
+that invalidation cancels without re-arming, that only the valid channel keeps
+control, and that the repeat resumes after recovery even when the value stays
+inside the hysteresis band. The callback only repeats while the value is still
+on the side of `temp_save`/`hum_save` it commanded for; that is upstream
+behaviour and is not changed.
+
 ## Mock limitations
 
 - Reporting: no sleep or poll jitter, no retransmission, no APS fragmentation,

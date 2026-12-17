@@ -357,6 +357,34 @@ static void app_cases(void)
                 T_EXPECT_PASS, g_stub.temp_count == writes_before, detail);
     }
 
+    /* A raw value retained across a failed acquisition is not fresh. Below the
+     * recovery threshold the measurement is still valid, so only the failure
+     * count can tell the two apart. */
+    app_reset();
+    app_sensor_init();
+    app_sensor_measurement();
+    int fresh_writes = g_stub.temp_count;
+    fail_acquisition();
+    config.temperature_offset = 100;
+    app_sensor_set_temperature();
+    int after_first_write = g_stub.temp_count;
+    fail_acquisition();
+    app_sensor_set_temperature();
+    snprintf(detail, sizeof(detail), "writes %d -> %d -> %d",
+             fresh_writes, after_first_write, g_stub.temp_count);
+    t_check("sensor/validity: an offset change after a failed acquisition republishes nothing",
+            T_EXPECT_PASS, after_first_write == fresh_writes &&
+            g_stub.temp_count == fresh_writes, detail);
+
+    /* One successful acquisition makes the retained values current again. */
+    app_sensor_measurement();
+    app_sensor_set_temperature();
+    snprintf(detail, sizeof(detail), "writes %d, published %d",
+             g_stub.temp_count, g_stub.temp_published);
+    t_check("sensor/validity: a fresh acquisition lets the offset apply again",
+            T_EXPECT_PASS, g_stub.temp_count == fresh_writes + 2 &&
+            g_stub.temp_published == VALID_TEMP + 100, detail);
+
     /* A valid measurement is still republished when the offset changes. */
     app_reset();
     app_sensor_init();
@@ -603,6 +631,218 @@ static void onoff_cases(void)
     t_check("sensor/onoff: control resumes when the measurement is valid again",
             T_EXPECT_PASS, g_stub.n_onoff_cmd == commands_while_invalid + 1 &&
             g_stub.last_onoff_cmd == ZCL_CMD_ONOFF_OFF, detail);
+
+    /* F02.1 reproduction: combined control used to re-arm the repeat timer it
+     * had just cancelled, so the surviving timer sent a command derived from an
+     * invalid measurement. Temperature is the only enabled channel. */
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT1);
+    onoff_bind(APP_ENDPOINT2);
+    g_stub.one_device = 1;
+    config.temperature_onoff = 1;
+    config.repeat_cmd = 1;
+    g_zcl_temperatureAttrs.value = 2000;
+    g_zcl_temperatureAttrs.temperature_onoff_high = 2500;
+    g_zcl_onOffSwitchCfgAttrs[0].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    proc_temp_hum_onoff();
+    int sh_t_posts = g_stub.n_timer_post;
+    int sh_t_cmds = g_stub.n_onoff_cmd;
+    int sh_t_cancels = g_stub.n_timer_cancel;
+    g_zcl_temperatureAttrs.value = SENSOR_TEMPERATURE_INVALID;
+    proc_temp_hum_onoff();
+    snprintf(detail, sizeof(detail),
+             "armed %d -> %d, cancelled %d -> %d, commands %d -> %d",
+             sh_t_posts, g_stub.n_timer_post, sh_t_cancels, g_stub.n_timer_cancel,
+             sh_t_cmds, g_stub.n_onoff_cmd);
+    t_check("sensor/onoff: shared actuator, temperature valid to invalid", T_EXPECT_PASS,
+            sh_t_posts == 1 && sh_t_cmds == 1 &&
+            g_stub.n_timer_post == sh_t_posts && g_stub.n_onoff_cmd == sh_t_cmds &&
+            g_stub.n_timer_cancel == sh_t_cancels + 1, detail);
+
+    /* Same for humidity as the only enabled channel. */
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT1);
+    onoff_bind(APP_ENDPOINT2);
+    g_stub.one_device = 1;
+    config.humidity_onoff = 1;
+    config.repeat_cmd = 1;
+    g_zcl_humidityAttrs.value = 5000;
+    g_zcl_humidityAttrs.humidity_onoff_high = 6000;
+    g_zcl_onOffSwitchCfgAttrs[1].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    proc_temp_hum_onoff();
+    int sh_h_posts = g_stub.n_timer_post;
+    int sh_h_cmds = g_stub.n_onoff_cmd;
+    int sh_h_cancels = g_stub.n_timer_cancel;
+    g_zcl_humidityAttrs.value = SENSOR_HUMIDITY_INVALID;
+    proc_temp_hum_onoff();
+    snprintf(detail, sizeof(detail),
+             "armed %d -> %d, cancelled %d -> %d, commands %d -> %d",
+             sh_h_posts, g_stub.n_timer_post, sh_h_cancels, g_stub.n_timer_cancel,
+             sh_h_cmds, g_stub.n_onoff_cmd);
+    t_check("sensor/onoff: shared actuator, humidity valid to invalid", T_EXPECT_PASS,
+            sh_h_posts == 1 && sh_h_cmds == 1 &&
+            g_stub.n_timer_post == sh_h_posts && g_stub.n_onoff_cmd == sh_h_cmds &&
+            g_stub.n_timer_cancel == sh_h_cancels + 1, detail);
+
+    /* Both channels enabled, one of them invalid: the invalid channel must not
+     * suppress the valid one, and the armed timer must be the valid one's. */
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT1);
+    onoff_bind(APP_ENDPOINT2);
+    g_stub.one_device = 1;
+    config.temperature_onoff = 1;
+    config.humidity_onoff = 1;
+    config.repeat_cmd = 1;
+    g_zcl_temperatureAttrs.value = SENSOR_TEMPERATURE_INVALID;
+    g_zcl_humidityAttrs.value = 5000;
+    g_zcl_humidityAttrs.humidity_onoff_high = 6000;
+    g_zcl_onOffSwitchCfgAttrs[1].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    proc_temp_hum_onoff();
+    int mix_posts = g_stub.n_timer_post;
+    int mix_cmds = g_stub.n_onoff_cmd;
+    ev_timer_event_t *mix_evt = stub_timer_entry(0);
+    s32 (*mix_cb)(void *) = mix_evt ? mix_evt->cb : NULL;
+    s32 mix_rc = mix_cb ? mix_cb(mix_evt->data) : 1;
+    snprintf(detail, sizeof(detail),
+             "armed %d, commands %d -> %d, repeat %d on ep %d",
+             mix_posts, mix_cmds, g_stub.n_onoff_cmd, mix_rc, g_stub.last_onoff_ep);
+    t_check("sensor/onoff: shared actuator, invalid temperature keeps humidity control",
+            T_EXPECT_PASS, mix_posts == 1 && mix_cmds == 1 && mix_cb != NULL &&
+            mix_rc == 0 && g_stub.n_onoff_cmd == mix_cmds + 1 &&
+            g_stub.last_onoff_cmd == ZCL_CMD_ONOFF_ON &&
+            g_stub.last_onoff_ep == APP_ENDPOINT2, detail);
+
+    /* Both channels invalid after both had controlled the shared actuator. */
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT1);
+    onoff_bind(APP_ENDPOINT2);
+    g_stub.one_device = 1;
+    config.temperature_onoff = 1;
+    config.humidity_onoff = 1;
+    config.repeat_cmd = 1;
+    g_zcl_temperatureAttrs.value = 2000;
+    g_zcl_temperatureAttrs.temperature_onoff_high = 2500;
+    g_zcl_humidityAttrs.value = 5000;
+    g_zcl_humidityAttrs.humidity_onoff_high = 6000;
+    g_zcl_onOffSwitchCfgAttrs[0].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    g_zcl_onOffSwitchCfgAttrs[1].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    proc_temp_hum_onoff();
+    int both_cmds = g_stub.n_onoff_cmd;
+    int both_posts = g_stub.n_timer_post;
+    int both_cancels = g_stub.n_timer_cancel;
+    g_zcl_temperatureAttrs.value = SENSOR_TEMPERATURE_INVALID;
+    g_zcl_humidityAttrs.value = SENSOR_HUMIDITY_INVALID;
+    proc_temp_hum_onoff();
+    snprintf(detail, sizeof(detail),
+             "commands %d -> %d, armed %d -> %d, cancelled %d -> %d",
+             both_cmds, g_stub.n_onoff_cmd, both_posts, g_stub.n_timer_post,
+             both_cancels, g_stub.n_timer_cancel);
+    t_check("sensor/onoff: shared actuator, both invalid, nothing is repeated",
+            T_EXPECT_PASS, both_cmds == 2 && g_stub.n_onoff_cmd == both_cmds &&
+            g_stub.n_timer_post == both_posts &&
+            g_stub.n_timer_cancel > both_cancels, detail);
+
+    /* The repeat callbacks themselves refuse an invalid measurement. */
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT1);
+    config.temperature_onoff = 1;
+    config.repeat_cmd = 1;
+    g_zcl_temperatureAttrs.value = 2000;
+    g_zcl_temperatureAttrs.temperature_onoff_high = 2500;
+    g_zcl_onOffSwitchCfgAttrs[0].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    proc_temp_hum_onoff();
+    ev_timer_event_t *t_evt = stub_timer_entry(0);
+    s32 (*t_cb)(void *) = t_evt ? t_evt->cb : NULL;
+    void *t_arg = t_evt ? t_evt->data : NULL;
+    g_zcl_temperatureAttrs.value = SENSOR_TEMPERATURE_INVALID;
+    int t_cmds = g_stub.n_onoff_cmd;
+    s32 t_rc = t_cb ? t_cb(t_arg) : 0;
+    snprintf(detail, sizeof(detail), "callback returned %d, commands %d -> %d",
+             t_rc, t_cmds, g_stub.n_onoff_cmd);
+    t_check("sensor/onoff: the temperature repeat callback refuses invalid data",
+            T_EXPECT_PASS, t_cb != NULL && t_rc == -1 && g_stub.n_onoff_cmd == t_cmds,
+            detail);
+
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT2);
+    config.humidity_onoff = 1;
+    config.repeat_cmd = 1;
+    g_zcl_humidityAttrs.value = 5000;
+    g_zcl_humidityAttrs.humidity_onoff_high = 6000;
+    g_zcl_onOffSwitchCfgAttrs[1].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    proc_temp_hum_onoff();
+    ev_timer_event_t *h_evt = stub_timer_entry(0);
+    s32 (*h_cb)(void *) = h_evt ? h_evt->cb : NULL;
+    void *h_arg = h_evt ? h_evt->data : NULL;
+    g_zcl_humidityAttrs.value = SENSOR_HUMIDITY_INVALID;
+    int h_cmds = g_stub.n_onoff_cmd;
+    s32 h_rc = h_cb ? h_cb(h_arg) : 0;
+    snprintf(detail, sizeof(detail), "callback returned %d, commands %d -> %d",
+             h_rc, h_cmds, g_stub.n_onoff_cmd);
+    t_check("sensor/onoff: the humidity repeat callback refuses invalid data",
+            T_EXPECT_PASS, h_cb != NULL && h_rc == -1 && g_stub.n_onoff_cmd == h_cmds,
+            detail);
+
+    /* Recovery without a threshold crossing: the value stays inside the
+     * hysteresis band, so no state change happens and only the repeat resumes. */
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT1);
+    onoff_bind(APP_ENDPOINT2);
+    g_stub.one_device = 1;
+    config.temperature_onoff = 1;
+    config.repeat_cmd = 1;
+    g_zcl_temperatureAttrs.value = 2000;
+    g_zcl_temperatureAttrs.temperature_onoff_high = 2500;
+    g_zcl_onOffSwitchCfgAttrs[0].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    proc_temp_hum_onoff();
+    g_zcl_temperatureAttrs.value = SENSOR_TEMPERATURE_INVALID;
+    proc_temp_hum_onoff();
+    int rec_cmds = g_stub.n_onoff_cmd;
+    int rec_posts = g_stub.n_timer_post;
+    g_zcl_temperatureAttrs.value = 1950;
+    proc_temp_hum_onoff();
+    ev_timer_event_t *rec_evt = stub_timer_entry(0);
+    s32 (*rec_cb)(void *) = rec_evt ? rec_evt->cb : NULL;
+    s32 rec_rc = rec_cb ? rec_cb(rec_evt->data) : 1;
+    snprintf(detail, sizeof(detail),
+             "commands %d -> %d, armed %d -> %d, repeat %d on ep %d",
+             rec_cmds, g_stub.n_onoff_cmd, rec_posts, g_stub.n_timer_post,
+             rec_rc, g_stub.last_onoff_ep);
+    t_check("sensor/onoff: shared actuator, repeats resume after recovery in band",
+            T_EXPECT_PASS, rec_cb != NULL && rec_rc == 0 &&
+            g_stub.n_onoff_cmd == rec_cmds + 1 &&
+            g_stub.n_timer_post == rec_posts + 1 &&
+            g_stub.last_onoff_cmd == ZCL_CMD_ONOFF_ON &&
+            g_stub.last_onoff_ep == APP_ENDPOINT1, detail);
+
+    /* The same, with the two endpoints on separate devices. */
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT1);
+    config.temperature_onoff = 1;
+    config.repeat_cmd = 1;
+    g_zcl_temperatureAttrs.value = 2000;
+    g_zcl_temperatureAttrs.temperature_onoff_high = 2500;
+    g_zcl_onOffSwitchCfgAttrs[0].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    proc_temp_hum_onoff();
+    g_zcl_temperatureAttrs.value = SENSOR_TEMPERATURE_INVALID;
+    proc_temp_hum_onoff();
+    int sep_cmds = g_stub.n_onoff_cmd;
+    int sep_posts = g_stub.n_timer_post;
+    g_zcl_temperatureAttrs.value = 1950;
+    proc_temp_hum_onoff();
+    ev_timer_event_t *sep_evt = stub_timer_entry(0);
+    s32 (*sep_cb)(void *) = sep_evt ? sep_evt->cb : NULL;
+    s32 sep_rc = sep_cb ? sep_cb(sep_evt->data) : 1;
+    snprintf(detail, sizeof(detail),
+             "commands %d -> %d, armed %d -> %d, repeat %d on ep %d",
+             sep_cmds, g_stub.n_onoff_cmd, sep_posts, g_stub.n_timer_post,
+             sep_rc, g_stub.last_onoff_ep);
+    t_check("sensor/onoff: separate devices, repeats resume after recovery in band",
+            T_EXPECT_PASS, sep_cb != NULL && sep_rc == 0 &&
+            g_stub.n_onoff_cmd == sep_cmds + 1 &&
+            g_stub.n_timer_post == sep_posts + 1 &&
+            g_stub.last_onoff_cmd == ZCL_CMD_ONOFF_ON &&
+            g_stub.last_onoff_ep == APP_ENDPOINT1, detail);
 
     t_blocked("sensor/supply: CHT8305 below its 2.5 V minimum",
               "no voltage gate exists in the acquisition path; needs bench validation");

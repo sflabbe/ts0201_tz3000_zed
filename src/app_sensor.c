@@ -626,12 +626,13 @@ bool app_sensor_measurement_valid() {
 }
 
 void  app_sensor_set_temperature() {
-    if (!sensor.inited || !sensor.valid) return;
+    /* A raw value retained across a failed acquisition is not fresh. */
+    if (!sensor.inited || !sensor.valid || sensor.failures) return;
     sensor.set_temperature();
 }
 
 void app_sensor_set_humidity() {
-    if (!sensor.inited || !sensor.valid) return;
+    if (!sensor.inited || !sensor.valid || sensor.failures) return;
     sensor.set_humidity();
 }
 

@@ -15,6 +15,17 @@ static ev_timer_event_t *timerHumEvt = NULL;
 static int16_t temp_save;
 static uint16_t hum_save;
 
+/* An invalid measurement must not drive or repeat an actuator command. */
+static bool temp_valid() {
+    zcl_temperatureAttr_t *tempAttrs = zcl_temperatureAttrGet();
+    return tempAttrs->value != SENSOR_TEMPERATURE_INVALID;
+}
+
+static bool hum_valid() {
+    zcl_humidityAttr_t *humAttrs = zcl_humidityAttrGet();
+    return humAttrs->value != SENSOR_HUMIDITY_INVALID;
+}
+
 #if HUMIDITY_TEST
 static uint16_t hum_test = 1800;        // 18%
 static uint8_t hum_direction = 1;
@@ -125,6 +136,11 @@ static int32_t temp_cmd_repeatCb(void *args) {
     zcl_onOffSwitchCfgAttr_t *onoffCfgAttrs = zcl_onOffSwitchCfgAttrGet();
     onoffCfgAttrs += idx;
 
+    if (tempAttrs->value == SENSOR_TEMPERATURE_INVALID) {
+        timerTempEvt = NULL;
+        return -1;
+    }
+
     if (sw_onoff[idx]) {
         if (one_device && config.humidity_onoff) cmdOnOff(ep, ZCL_CMD_ONOFF_ON);
         else if (((tempAttrs->value / 10) >= (temp_save / 10) && onoffCfgAttrs->switchActions == ZCL_SWITCH_ACTION_OFF_ON) ||
@@ -167,6 +183,11 @@ static int32_t hum_cmd_repeatCb(void *args) {
     onoffCfgAttrs += idx;
 
 //    printf("ctrl hum set. hum: %d, hum_save: %d\r\n", humAttrs->value, hum_save);
+
+    if (humAttrs->value == SENSOR_HUMIDITY_INVALID) {
+        timerHumEvt = NULL;
+        return -1;
+    }
 
     if (sw_onoff[idx]) {
         if (one_device && config.temperature_onoff) cmdOnOff(ep, ZCL_CMD_ONOFF_ON);
@@ -267,6 +288,9 @@ static void proc_temp_onoff(uint8_t ep) {
                         cmdOnOff(ep, ZCL_CMD_ONOFF_OFF);
                     }
                 }
+
+                if (!one_device && !timerTempEvt && config.repeat_cmd)
+                    timerTempEvt = TL_ZB_TIMER_SCHEDULE(temp_cmd_repeatCb, (void *)((uint32_t)ep), seconds);
             }
         }
     }
@@ -380,6 +404,9 @@ static void proc_hum_onoff(uint8_t ep) {
                     }
                     APP_DEBUG(HUMIDITY_TEST, "OFF. hum: %d%%\r\n", humAttrs->value / 100);
                 }
+
+                if (!one_device && !timerHumEvt && config.repeat_cmd)
+                    timerHumEvt = TL_ZB_TIMER_SCHEDULE(hum_cmd_repeatCb, (void *)((uint32_t)ep), seconds);
             }
         }
     }
@@ -433,7 +460,7 @@ static void procTempHumOnOff(uint8_t t_ep, uint8_t h_ep) {
                 if(timerHumEvt) TL_ZB_TIMER_CANCEL(&timerHumEvt);
             }
 
-            if (!timerHumEvt && config.repeat_cmd) timerHumEvt = TL_ZB_TIMER_SCHEDULE(hum_cmd_repeatCb, (void *)((uint32_t)h_ep), seconds);
+            if (!timerHumEvt && config.repeat_cmd && hum_valid()) timerHumEvt = TL_ZB_TIMER_SCHEDULE(hum_cmd_repeatCb, (void *)((uint32_t)h_ep), seconds);
 
         }
 
@@ -457,7 +484,7 @@ static void procTempHumOnOff(uint8_t t_ep, uint8_t h_ep) {
                 if(timerTempEvt) TL_ZB_TIMER_CANCEL(&timerTempEvt);
             }
 
-            if (!timerTempEvt && config.repeat_cmd) timerTempEvt = TL_ZB_TIMER_SCHEDULE(temp_cmd_repeatCb, (void *)((uint32_t)t_ep), seconds);
+            if (!timerTempEvt && config.repeat_cmd && temp_valid()) timerTempEvt = TL_ZB_TIMER_SCHEDULE(temp_cmd_repeatCb, (void *)((uint32_t)t_ep), seconds);
         }
 
         if (config.temperature_onoff && config.humidity_onoff) {
@@ -466,7 +493,7 @@ static void procTempHumOnOff(uint8_t t_ep, uint8_t h_ep) {
                 cmdOnOff(t_ep, ZCL_CMD_ONOFF_ON);
                 if(timerTempEvt) TL_ZB_TIMER_CANCEL(&timerTempEvt);
                 if(timerHumEvt) TL_ZB_TIMER_CANCEL(&timerHumEvt);
-                if (config.repeat_cmd) timerTempEvt = TL_ZB_TIMER_SCHEDULE(temp_cmd_repeatCb, (void *)((uint32_t)t_ep), seconds);
+                if (config.repeat_cmd && temp_valid()) timerTempEvt = TL_ZB_TIMER_SCHEDULE(temp_cmd_repeatCb, (void *)((uint32_t)t_ep), seconds);
             }
 
             if (sw_onoff[h_idx] == ON && common_sw_onoff[h_idx] != ON) {
@@ -474,7 +501,7 @@ static void procTempHumOnOff(uint8_t t_ep, uint8_t h_ep) {
                 cmdOnOff(h_ep, ZCL_CMD_ONOFF_ON);
                 if(timerTempEvt) TL_ZB_TIMER_CANCEL(&timerTempEvt);
                 if(timerHumEvt) TL_ZB_TIMER_CANCEL(&timerHumEvt);
-                if (config.repeat_cmd) timerHumEvt = TL_ZB_TIMER_SCHEDULE(hum_cmd_repeatCb, (void *)((uint32_t)h_ep), seconds);
+                if (config.repeat_cmd && hum_valid()) timerHumEvt = TL_ZB_TIMER_SCHEDULE(hum_cmd_repeatCb, (void *)((uint32_t)h_ep), seconds);
             }
 
             if (sw_onoff[t_idx] == OFF && common_sw_onoff[t_idx] != OFF) {
@@ -483,7 +510,7 @@ static void procTempHumOnOff(uint8_t t_ep, uint8_t h_ep) {
                     cmdOnOff(t_ep, ZCL_CMD_ONOFF_OFF);
                     if(timerTempEvt) TL_ZB_TIMER_CANCEL(&timerTempEvt);
                     if(timerHumEvt) TL_ZB_TIMER_CANCEL(&timerHumEvt);
-                    if (config.repeat_cmd) timerTempEvt = TL_ZB_TIMER_SCHEDULE(temp_cmd_repeatCb, (void *)((uint32_t)t_ep), seconds);
+                    if (config.repeat_cmd && temp_valid()) timerTempEvt = TL_ZB_TIMER_SCHEDULE(temp_cmd_repeatCb, (void *)((uint32_t)t_ep), seconds);
                 }
             }
 
@@ -493,8 +520,17 @@ static void procTempHumOnOff(uint8_t t_ep, uint8_t h_ep) {
                     cmdOnOff(h_ep, ZCL_CMD_ONOFF_OFF);
                     if(timerTempEvt) TL_ZB_TIMER_CANCEL(&timerTempEvt);
                     if(timerHumEvt) TL_ZB_TIMER_CANCEL(&timerHumEvt);
-                    if (config.repeat_cmd) timerHumEvt = TL_ZB_TIMER_SCHEDULE(hum_cmd_repeatCb, (void *)((uint32_t)h_ep), seconds);
+                    if (config.repeat_cmd && hum_valid()) timerHumEvt = TL_ZB_TIMER_SCHEDULE(hum_cmd_repeatCb, (void *)((uint32_t)h_ep), seconds);
                 }
+            }
+
+            /* Both timers are cancelled while a measurement is invalid, so
+             * the repeat has to resume once it is valid again even when the
+             * value stayed inside the hysteresis band. One shared actuator
+             * needs one repeat stream, so only one channel is armed. */
+            if (!timerTempEvt && !timerHumEvt && config.repeat_cmd) {
+                if (temp_valid()) timerTempEvt = TL_ZB_TIMER_SCHEDULE(temp_cmd_repeatCb, (void *)((uint32_t)t_ep), seconds);
+                else if (hum_valid()) timerHumEvt = TL_ZB_TIMER_SCHEDULE(hum_cmd_repeatCb, (void *)((uint32_t)h_ep), seconds);
             }
         }
 

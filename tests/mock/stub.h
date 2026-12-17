@@ -52,4 +52,7 @@ extern stub_t g_stub;
 
 void stub_reset(void);
 
+/* Timer pool entry, so a test can invoke a repeat callback directly. */
+ev_timer_event_t *stub_timer_entry(int index);
+
 #endif /* TESTS_MOCK_STUB_H */
