@@ -35,19 +35,25 @@ typedef enum {
  * conditions - supply voltage VCC 2.5 .. 5.0 V. Below 2.5 V no measurement is
  * specified, so none may be published.
  *
- * Experimental (F03). The gate is evaluated on drv_get_adc_data(), the board's
- * battery measurement, not on a dedicated sensor-supply measurement: the sensor
- * supply topology and the ADC error are not characterised (docs/ROADMAP.md).
- * The trip point keeps 100 mV (4 %) of margin on the safe side, because a
- * reading that is too high would accept a measurement taken below the minimum.
- */
-#define SENSOR_SUPPLY_MIN_MV            2500
-#define SENSOR_UNDERVOLTAGE_MV          (SENSOR_SUPPLY_MIN_MV + 100)
+ * EXPERIMENTAL THRESHOLDS (F03, F03.1). The three values below are placeholders
+ * until the voltage sweep in docs/VALIDATION.md has been measured. They are
+ * evaluated on drv_get_adc_data(), the board's battery measurement, not on a
+ * dedicated sensor-supply measurement: neither the sensor supply topology nor
+ * the ADC error is characterised.
+ *
+ * The normal power source is two rechargeable AAA NiMH cells, nominal 2400 mV
+ * (AGENTS.md, "Project requirements"). A NiMH pack spends most of its discharge
+ * cycle below SENSOR_RECOVERY_MV, so this gate may keep the sensor inactive for
+ * a large part of it: a known limitation of these numbers, not a property of
+ * the battery. NiMH operation is therefore not claimed until it is measured.
+ * Do not lower the trip point towards the observed NiMH voltage to compensate:
+ * a measurement taken below the datasheet minimum is not specified. */
+#define SENSOR_SUPPLY_MIN_MV            2500        /* datasheet, not experimental */
+#define SENSOR_UNDERVOLTAGE_MV          (SENSOR_SUPPLY_MIN_MV + 100)   /* experimental */
 /* Validity returns only above this level and only after a successful
- * acquisition. 100 mV of hysteresis is far above the ADC step (about 1.2 mV)
- * and below any healthy battery, so an oscillating supply cannot re-enable the
- * sensor and a good battery cannot stay blocked. */
-#define SENSOR_RECOVERY_MV              (SENSOR_UNDERVOLTAGE_MV + 100)
+ * acquisition. 100 mV of hysteresis, far above the ADC step (about 1.2 mV), so
+ * an oscillating supply cannot re-enable the sensor; experimental as well. */
+#define SENSOR_RECOVERY_MV              (SENSOR_UNDERVOLTAGE_MV + 100)  /* experimental */
 #endif
 
 sensor_error_t app_sensor_init();

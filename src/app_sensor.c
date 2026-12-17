@@ -546,6 +546,25 @@ static sensor_error_t app_aht20_measurement() {
 #endif /* SENSOR_USED */
 
 
+#if (SENSOR_USED == SENSOR_CHT8305)
+/* One ADC sample per acquisition, from the measurement the battery attribute
+ * and the SDK's own 2.2 V protection already use. The latch outlives the
+ * acquisition, so the sensor is not touched again until the supply has
+ * recovered: no I2C traffic, no initialisation, no publication. */
+static bool app_sensor_supply_available() {
+    uint16_t mv = drv_get_adc_data();
+
+    if (sensor.undervoltage) {
+        if (mv < SENSOR_RECOVERY_MV) return false;
+        sensor.undervoltage = false;
+    } else if (mv < SENSOR_UNDERVOLTAGE_MV) {
+        sensor.undervoltage = true;
+    }
+
+    return !sensor.undervoltage;
+}
+#endif
+
 sensor_error_t app_sensor_init() {
     sensor_error_t ret = SENSOR_OK;
 
@@ -577,6 +596,16 @@ sensor_error_t app_sensor_init() {
     sensor.valid = false;       /* only a successful acquisition is valid   */
     sensor.failures = 0;
 
+#if (SENSOR_USED == SENSOR_CHT8305)
+    /* Startup goes through here too (src/app_main.c), so the gate is evaluated
+     * before the driver is touched: below the trip point the sensor is never
+     * scanned, never addressed and never configured. SENSOR_ERROR here means
+     * "not attempted", not a bus failure. */
+    if (!app_sensor_supply_available()) {
+        return SENSOR_ERROR;
+    }
+#endif
+
     ret = sensor.init();
 
     if (ret == SENSOR_OK) sensor.inited = true;
@@ -597,25 +626,6 @@ static void app_sensor_invalidate() {
     zcl_setAttrVal(APP_ENDPOINT1, ZCL_CLUSTER_MS_RELATIVE_HUMIDITY,
                    ZCL_RELATIVE_HUMIDITY_MEASUREMENT_ATTRID_MEASUREDVALUE, (uint8_t*)&humidity);
 }
-
-#if (SENSOR_USED == SENSOR_CHT8305)
-/* One ADC sample per acquisition, from the measurement the battery attribute
- * and the SDK's own 2.2 V protection already use. The latch outlives the
- * acquisition, so the sensor is not touched again until the supply has
- * recovered: no I2C traffic, no initialisation, no publication. */
-static bool app_sensor_supply_available() {
-    uint16_t mv = drv_get_adc_data();
-
-    if (sensor.undervoltage) {
-        if (mv < SENSOR_RECOVERY_MV) return false;
-        sensor.undervoltage = false;
-    } else if (mv < SENSOR_UNDERVOLTAGE_MV) {
-        sensor.undervoltage = true;
-    }
-
-    return !sensor.undervoltage;
-}
-#endif
 
 void app_sensor_measurement() {
 #if (SENSOR_USED == SENSOR_CHT8305)

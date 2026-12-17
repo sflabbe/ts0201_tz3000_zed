@@ -11,10 +11,12 @@
  *      from an invalid measurement.
  *
  * Case order matters: `dev` in cht8305.c is a file static, so the "read before
- * init" case must run before any successful initialisation.
+ * init" case must run before any successful initialisation, and the supply
+ * latch in app_sensor.c outlives stub_reset(), so a case that needs the gate
+ * open starts at a healthy level.
  *
- * Not simulated: the supply voltage, the I2C bus itself (clock stretching,
- * stuck lines, timing) and a real coordinator.
+ * Not simulated: the ADC itself (the supply is one integer in the stub), the
+ * I2C bus (clock stretching, stuck lines, timing) and a real coordinator.
  */
 #include "stub.h"
 #include "result.h"
@@ -1168,8 +1170,9 @@ static void supply_cases(void)
     char name[128];
     char detail[192];
 
-    /* Startup below the trip point: the driver may answer, but no measurement
-     * is accepted and nothing is published. */
+    /* Startup below the trip point, through the call src/app_main.c makes:
+     * app_sensor_init() has to evaluate the gate before it touches the bus, so
+     * the sensor is not scanned, addressed or configured at all. */
     supply_reset(SENSOR_UNDERVOLTAGE_MV - 200);
     sensor_error_t init_status = app_sensor_init();
     int scans_after_init = g_stub.n_scan;
@@ -1177,13 +1180,50 @@ static void supply_cases(void)
         app_sensor_measurement();
     }
     snprintf(detail, sizeof(detail),
-             "init %d, valid %d, attribute writes %d, scans %d -> %d",
-             init_status, app_sensor_measurement_valid(), g_stub.n_setattr,
-             scans_after_init, g_stub.n_scan);
-    t_check("sensor/supply: startup below the trip point publishes nothing",
-            T_EXPECT_PASS, init_status == SENSOR_OK &&
-            !app_sensor_measurement_valid() && g_stub.n_setattr == 0 &&
-            g_stub.n_scan == scans_after_init, detail);
+             "init %d, scans %d, reads %d, attribute writes %d, valid %d",
+             init_status, g_stub.n_scan, g_stub.n_i2c_read, g_stub.n_setattr,
+             app_sensor_measurement_valid());
+    t_check("sensor/supply: startup below the trip point initialises nothing and publishes nothing",
+            T_EXPECT_PASS, init_status != SENSOR_OK && scans_after_init == 0 &&
+            g_stub.n_scan == 0 && g_stub.n_i2c_read == 0 && g_stub.n_setattr == 0 &&
+            !app_sensor_measurement_valid(), detail);
+
+    /* The same call at a healthy supply still initialises, so the gate does not
+     * disable the sensor: only the level decides. */
+    supply_reset(3000);
+    sensor_error_t init_ok = app_sensor_init();
+    int scans_ok = g_stub.n_scan;
+    app_sensor_measurement();
+    snprintf(detail, sizeof(detail), "init %d, scans %d, valid %d, temperature %d",
+             init_ok, scans_ok, app_sensor_measurement_valid(), g_stub.temp_published);
+    t_check("sensor/supply: startup at a healthy supply initialises and measures",
+            T_EXPECT_PASS, init_ok == SENSOR_OK && scans_ok > 0 &&
+            app_sensor_measurement_valid() && g_stub.temp_count == 1 &&
+            g_stub.temp_published == VALID_TEMP, detail);
+
+    /* A startup that was refused must not become valid by itself: the sensor
+     * stays untouchable until the supply reaches the recovery level, and only a
+     * successful acquisition after that publishes. */
+    supply_reset(SENSOR_UNDERVOLTAGE_MV - 50);
+    sensor_error_t init_gated = app_sensor_init();
+    int scans_gated = g_stub.n_scan;
+    g_stub.adc_mv = SENSOR_RECOVERY_MV - 1;
+    app_sensor_measurement();
+    snprintf(detail, sizeof(detail),
+             "init %d at %d mV, scans %d, then %d mV: valid %d, writes %d",
+             init_gated, SENSOR_UNDERVOLTAGE_MV - 50, scans_gated,
+             SENSOR_RECOVERY_MV - 1, app_sensor_measurement_valid(), g_stub.temp_count);
+    t_check("sensor/supply: a refused startup stays gated below the recovery level",
+            T_EXPECT_PASS, init_gated != SENSOR_OK && scans_gated == 0 &&
+            !app_sensor_measurement_valid() && g_stub.temp_count == 0, detail);
+
+    g_stub.adc_mv = SENSOR_RECOVERY_MV;
+    app_sensor_measurement();
+    snprintf(detail, sizeof(detail), "after recovery: valid %d, temperature %d, writes %d",
+             app_sensor_measurement_valid(), g_stub.temp_published, g_stub.temp_count);
+    t_check("sensor/supply: recovery above the recovery level initialises the sensor once",
+            T_EXPECT_PASS, app_sensor_measurement_valid() && g_stub.n_scan > scans_gated &&
+            g_stub.temp_count == 1 && g_stub.temp_published == VALID_TEMP, detail);
 
     /* Immediately below, at and above the trip point, each row starting from a
      * valid measurement at a healthy supply. The gate opens only above
@@ -1444,6 +1484,9 @@ static void supply_cases(void)
     t_blocked("sensor/supply: behaviour at a real 2.2 .. 2.5 V supply",
               "needs bench validation of the sensor output and of the MCU protection "
               "at BATTERY_SAFETY_THRESHOLD");
+    t_blocked("sensor/supply: operation across the NiMH discharge cycle",
+              "the normal power source is two NiMH cells, nominal 2400 mV, which is "
+              "mostly below the recovery level; needs the sweep in docs/VALIDATION.md");
 }
 
 int main(void)

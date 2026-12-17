@@ -147,29 +147,48 @@ instead of returning early when one exists: a timer left over from a channel
 that has since been invalidated is replaced, which is what keeps the command
 consistent after recovery.
 
-## Voltage gate (F03)
+## Voltage gate (F03, F03.1)
 
 The CHT8305 is specified from 2.5 V only: SENSYLINK, *CHT8305 Digital Humidity
 and Temperature Sensor*, Oct. 2017 Rev. 1.1, recommended operating conditions
 `VCC 2.5 .. 5.0 V` (the feature list quotes 2.5 .. 5.5 V; the electrical
-characteristics use 5.0 V as the maximum). `src/app_sensor.c` therefore samples
-the supply once per acquisition, before the sensor is touched, and refuses the
-acquisition below `SENSOR_UNDERVOLTAGE_MV` (2600 mV = datasheet minimum + 100 mV
-of margin). A refusal invalidates at once - the `SENSOR_FAILURE_LIMIT` (3)
-counter stays what it is, an I2C error budget - sets `inited` false so recovery
-starts from one reinitialisation, and returns before any I2C access. Validity
-comes back only above `SENSOR_RECOVERY_MV` (2700 mV, 100 mV of hysteresis) *and*
-only after a successful acquisition; the latch lives in the acquisition state,
-so an oscillating supply cannot re-enable the sensor, and a board that boots
-below the trip point publishes nothing.
+characteristics use 5.0 V as the maximum). `src/app_sensor.c` samples the supply
+before the sensor is touched and refuses to work below
+`SENSOR_UNDERVOLTAGE_MV` (2600 mV = datasheet minimum + 100 mV).
+
+Both thresholds are **experimental** (F03.1): the supply topology and the ADC
+error are unknown, and the normal power source is two NiMH cells, nominal
+2400 mV - a level below the 2700 mV recovery point, so these numbers may keep
+the sensor inactive for much of the discharge cycle. That is a known limitation
+of the thresholds, not a property of the battery, and no NiMH compatibility is
+claimed; `docs/VALIDATION.md` lists the measurements that would settle it. The
+datasheet minimum itself is not experimental and must not be lowered.
+
+The gate is evaluated in two places, and it is the same latch:
+
+- `app_sensor_init()` - the call `src/app_main.c` makes at startup. Below the
+  trip point it returns `SENSOR_ERROR` without scanning, addressing or
+  configuring the sensor at all, so a node that boots on a discharged pack never
+  powers the measurement path. `SENSOR_ERROR` there means "not attempted".
+- `app_sensor_measurement()` - every acquisition. A refusal invalidates at once
+  instead of waiting for `SENSOR_FAILURE_LIMIT` (3), which stays what it is, an
+  I2C error budget; it sets `inited` false so recovery starts from one
+  reinitialisation, and returns before any I2C access. Validity comes back only
+  above `SENSOR_RECOVERY_MV` (2700 mV, 100 mV of hysteresis) *and* only after a
+  successful acquisition, so an oscillating supply cannot re-enable the sensor.
+
+A recovery acquisition reads the ADC twice (once in `app_sensor_measurement()`,
+once in `app_sensor_init()`); the second sample is the price of gating
+initialisation itself. Every other acquisition reads it once.
 
 The measured quantity is `drv_get_adc_data()`, the same value the battery
-attribute and the SDK's own `BATTERY_SAFETY_THRESHOLD` (2200 mV) protection use.
-On the TLSR8258 that is VBAT mode: `ADC_VREF_1P2V` reference, 14-bit result,
-input pre-scaled by 8, `adc_vol_mv = code * 8 * vref >> 13`, i.e. about 1.2 mV
-per step from 1175 mV nominal, trimmed at boot from the flash calibration. The
-gate costs one ADC sample (about 0.7 ms at the 23 kHz sample rate) per
-acquisition; the main loop already calls the same function every 200 ms.
+attribute and the SDK's own `BATTERY_SAFETY_THRESHOLD` (2200 mV) protection use;
+that protection is untouched. On the TLSR8258 the function is VBAT mode:
+`ADC_VREF_1P2V` reference, 14-bit result, input pre-scaled by 8,
+`adc_vol_mv = code * 8 * vref >> 13`, i.e. about 1.2 mV per step from 1175 mV
+nominal, trimmed at boot from the flash calibration. The gate costs one sample
+(about 0.7 ms at the 23 kHz sample rate) per acquisition; the main loop already
+calls the same function every 200 ms.
 
 Not implemented, deliberately:
 
@@ -178,17 +197,20 @@ Not implemented, deliberately:
   does not document its scale or accuracy, the current config leaves `VCCEN` at
   0, and it would add a second measurement path with no demonstrated benefit;
 - `VCCS` (config bit 11), which is a `VCC > 2.8 V` status bit, too coarse and
-  too high to implement a 2.5 V limit.
+  too high to implement a 2.5 V limit;
+- any form of battery chemistry detection, with the thresholds above kept as the
+  single place that would change.
 
-Tests: `supply_cases()` in `tests/sensor/sensor_test.c`, 15 cases plus four
+Tests: `supply_cases()` in `tests/sensor/sensor_test.c`, 18 cases plus five
 BLOCKED rows. The supply is one integer in `tests/mock/stub.c`
 (`g_stub.adc_mv`, 3300 mV by default), counted in `g_stub.n_adc` so a case can
 assert that a refused acquisition costs exactly one sample and no I2C traffic.
-Covered: cold start below the trip point, one mV below/at/above the trip point,
-a drop after a valid acquisition, persistent undervoltage with and without a
-responding device, oscillation between the trip and recovery levels, the
-recovery boundary, failed and successful acquisitions after recovery, offset
-writes while gated, the On/Off hold, and the unchanged I2C failure recovery.
+Covered: the startup call of `src/app_main.c` below the trip point, at a healthy
+supply, refused and then recovered; one mV below/at/above the trip point; a drop
+after a valid acquisition; persistent undervoltage with and without a responding
+device; oscillation between the trip and recovery levels; the recovery boundary;
+failed and successful acquisitions after recovery; offset writes while gated; the
+On/Off hold; and the unchanged I2C failure recovery.
 
 ## Mock limitations
 
@@ -221,6 +243,7 @@ writes while gated, the On/Off hold, and the unchanged I2C failure recovery.
 | ADC accuracy on the supply node | the reference is factory-trimmed and the error of the VBAT path is unspecified; needs a calibrated supply sweep |
 | cost of the extra ADC sample | about 0.7 ms and one SAR conversion per acquisition; needs a current measurement |
 | behaviour at a real 2.2 .. 2.5 V supply | needs bench validation of the sensor output and of the MCU protection at `BATTERY_SAFETY_THRESHOLD` |
+| operation across the NiMH discharge cycle | the normal power source is two NiMH cells, nominal 2400 mV, mostly below the recovery level; needs the sweep in `docs/VALIDATION.md` |
 | `minInterval` `0xFFFF` with `maxInterval` 0 | normalised by the ZCL parser before the reporting table |
 
 No physical behaviour is claimed anywhere in these tests.

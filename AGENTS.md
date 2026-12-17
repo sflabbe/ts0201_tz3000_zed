@@ -4,6 +4,19 @@ Firmware for Tuya/TS0201 Zigbee temperature+humidity sensors on Telink TLSR8258
 (TC32). Fork of https://github.com/slacky1965/ts0201_tz3000_zed; baseline commit
 `9c2f404`, firmware v1.0.10, board 0x15.
 
+## Project requirements
+
+1. The normal power source is two rechargeable AAA NiMH cells, nominal 2400 mV.
+   Operation across the normal NiMH discharge cycle is a requirement: do not
+   reintroduce the assumption that a healthy battery is above 2.7 V, and do not
+   treat an alkaline discharge curve as the design case.
+2. NiMH compatibility is **not yet proven**. The acquisition gate in
+   `src/app_sensor.c` uses experimental thresholds; the measurements that would
+   support the claim are listed in `docs/VALIDATION.md`.
+3. The CHT8305 datasheet minimum supply is 2500 mV. A measurement taken below it
+   is not specified and must not be published, so the validity threshold must
+   not be lowered to gain NiMH run time.
+
 ## Hard rules
 
 1. Do not change firmware behavior unless the current phase in `docs/ROADMAP.md`

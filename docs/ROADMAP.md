@@ -105,6 +105,30 @@ infrastructure.
 - Host suite: 218 cases, 200 pass, 12 known reporting/battery defects, 6
   blocked, no unexpected result. 15 new supply cases in `supply_cases()`.
 
+## F03.1 - what was delivered
+
+- NiMH recorded as a project requirement (`AGENTS.md`, "Project requirements"):
+  the normal power source is two rechargeable AAA cells, nominal 2400 mV, so an
+  assumption that a healthy battery exceeds 2.7 V must not come back.
+- `SENSOR_UNDERVOLTAGE_MV` (2600) and `SENSOR_RECOVERY_MV` (2700) are now marked
+  experimental in the code, together with what depends on them: topology, ADC
+  error, and the fact that a NiMH pack spends most of its cycle below the
+  recovery level. The values did not change; the datasheet minimum (2500 mV) is
+  the only non-experimental number and is not to be lowered for run time.
+- Startup now goes through the gate: `app_sensor_init()` - the call
+  `src/app_main.c` makes - evaluates the supply before it touches the driver and
+  returns `SENSOR_ERROR` without scanning, addressing or configuring the sensor.
+  A recovery acquisition therefore reads the ADC twice, once in the acquisition
+  and once in the initialisation; every other acquisition reads it once.
+- The MCU protection is untouched: `voltage_detect()` still acts at
+  `BATTERY_SAFETY_THRESHOLD` (2200 mV), and `src/app_battery.c` is unchanged.
+- Hardware validation stays pending and is now specified: `docs/VALIDATION.md`
+  holds the 3000 -> 2200 mV sweep, the equipment, the per-step record and the
+  decision rule. No NiMH compatibility is claimed before it is run.
+- Host suite: 222 cases, 203 pass, 12 known reporting/battery defects, 7
+  blocked, no unexpected result. The supply group is 18 cases plus 5 blocked
+  rows, three of the cases covering the startup path.
+
 ## Gates for later phases
 
 The following are prerequisites that later phases must respect:
