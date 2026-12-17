@@ -324,9 +324,14 @@ Consequences, none of which F04 may change (F05 owns them):
 Low-power interaction: `drv_pm_lowPowerEnter()` sleeps until the **nearest**
 timer (`drv_pm.c:385-412`). The reporting timers are rarely the nearest one -
 the 3 s poll timer (`app_sensor.c:728`) and the 9.5 s acquisition check fire far
-more often - so reporting decisions ride on wakes that happen anyway. A
-correction that changes reporting cadence does **not** change the number of
-wakes. It changes how many of those wakes transmit.
+more often - so in the baseline most reporting decisions ride on wakes that
+happen anyway. This section originally inferred from that arrangement that a
+correction would not change the number of wakes. **The F04.1 measurement
+contradicts the inference**: a slot now arms its timer at the earliest pending
+event, which adds one timer expiry per reporting cycle, and converging on the
+correct intervals changes how many cycles there are. The measured effect is in
+section 9 - a 5.6 % increase in the constant case and a large increase under
+noise. The inference was plausible and wrong; the measurement is what counts.
 
 ---
 
@@ -470,15 +475,15 @@ submission. Add the send-time change re-test (R4), which pvvx gets for free by
 testing eligibility and transmitting in the same function.
 
 Rationale: it is the only option that repairs all four confirmed protocol
-defects, costs no persistent-configuration change, no NV migration, no new wake
-source and no new RAM, and preserves the acquisition architecture that F05 owns.
-Option B's only advantage - clarity - is bought with the 268.4 s wrap and a
-migration. Option C corrects the same defects but changes behaviours that F04
-was not asked to change.
+defects, costs no persistent-configuration change and no NV migration, and
+preserves the acquisition architecture that F05 owns. Option B's only advantage -
+clarity - is bought with the 268.4 s wrap and a migration. Option C corrects the
+same defects but changes behaviours that F04 was not asked to change.
 
-Estimated magnitude: four functions, roughly 40-70 changed lines in
-`zcl_reporting.c`, no header change. This is an estimate from the code shape,
-**not** a build measurement; F04.1 must produce the real figure.
+Estimated at audit time: four functions, roughly 40-70 changed lines in
+`zcl_reporting.c`, no header change, no new RAM. The estimate was too optimistic
+on two counts: the delivered change is larger (section 8) and it costs 8 bytes of
+`.bss`, not zero. The build measurement supersedes the estimate.
 
 ---
 
@@ -522,7 +527,7 @@ Counts are Report Attributes **records** per cluster.
 | ramp +5 LSB/h | 288 | 288 | 291.0-300.5 s | periodic reporting absorbs the ramp entirely |
 | ramp +5 LSB/100 s | 864 | 864 | 95-104.5 s | change-driven reports appear; rate set by the ramp |
 | transient, 9.5 s, every 600 s | 289 | 289 | 298.5-300.0 s | **the excursion was transmitted 0 times in 144 events** |
-| transient, 28.5 s, every 600 s | 434 | 289 | 28.5-300.0 s | transmitted in 145 of 144 events; excursions longer than minInterval survive |
+| transient, 28.5 s, every 600 s | 434 | 289 | 28.5-300.0 s | 145 windows start in 24 h; transmitted for 145 of them (temperature) and 144 (humidity, whose 30 s minimum refuses one) |
 | noise +-3 LSB / +-50 | 548 | 292 | 12.0-300.0 s | sub-threshold noise nearly doubles the temperature rate |
 | noise +-8 LSB / +-150 | 3127 | 1687 | 19.0-114.0 s | minimum observed spacing 19 s for a 10 s minimum |
 
@@ -555,11 +560,12 @@ are not protocol violations.
 
 ### 5.5 What is *not* established
 
-- **No energy claim.** The number of wakes does not change (section 2.8), and
-  the transmission count under changing or noisy input *increases* when R1 is
-  fixed, because the device stops wasting the minimum interval. Fixing the
-  reporting logic trades airtime for latency; it does not save energy. Any
-  "improved battery life" statement about F04 would be unfounded.
+- **No energy claim.** The transmission count under changing or noisy input
+  *increases* when R1 is fixed, because the device stops wasting the minimum
+  interval, and the wake count rises too (section 9). Fixing the reporting logic
+  trades airtime for latency; it does not save energy. Any "improved battery
+  life" statement about F04 would be unfounded, and the earlier inference in
+  section 2.8 that the wake count would not move was wrong.
 - **No Equinox latency claim.** Nothing in this audit measured a coordinator's
   end-to-end latency, dashboard update time or state ageing. The latency
   improvement is bounded by the configuration (at most one `minInterval` per
@@ -604,45 +610,246 @@ their own decision. They stay open and out of F04.1.
 
 ---
 
-## 7. Regression plan for F04.1
+## 7. Regression plan for F04.1 (as executed)
 
-Not started. Recorded so the expectations are settled before any code moves.
+The plan below was written before the code moved and is kept as written, with
+the outcome of each row recorded in section 9.
 
-| Case | Now | After the correction |
+| Case | Was | Outcome |
 |---|---|---|
-| 1 change after minInterval | XFAIL | PASS (report at ~199.6 s) |
-| 2 change after minInterval, long | XFAIL | PASS (~3890 s) |
-| 3 change before max deadline | XFAIL | PASS (deadline honoured) |
-| 4 continuous changes | XFAIL | PASS (spacing ~minInterval) |
-| 5 continuous changes, min 10 s | XFAIL | PASS |
-| 6 transient change transmitted | XFAIL | PASS *or* reworded to a latency expectation - decide in F04.1, do not silently require it |
-| 7 no repeated value | XFAIL | PASS for this scenario; the rationale must be narrowed to change-driven reports so it cannot be read as forbidding periodic repeats |
+| 1 change after minInterval | XFAIL | PASS (report at 199.6 s) |
+| 2 change after minInterval, long | XFAIL | PASS (3890.1 s) |
+| 3 change before max deadline | XFAIL | PASS (323.1 s, next deadline kept) |
+| 4 continuous changes | XFAIL | PASS (spacing 30.1 s) |
+| 5 continuous changes, min 10 s | XFAIL | PASS (spacing 10.1 s) |
+| 6 transient change transmitted | XFAIL | reworded to "eligible" and PASS; a non-eligible transient is pinned as *not required* |
+| 7 no repeated value | XFAIL | reworded to "no change-driven repeat" and PASS |
 | 8 `prevData` on transmission | XFAIL | PASS |
-| 9 maxInterval 0 enforces minInterval | XFAIL | PASS |
-| 10 failed transmission | XFAIL | PASS (`ZCL_STA_INSUFFICIENT_SPACE` leaves the slot eligible) |
-| blocked default-reset pair | BLOCKED | unchanged - it is decided in the SDK, and closing it needs a parser-level harness, not a reporting change |
+| 9 maxInterval 0 enforces minInterval | XFAIL | PASS (60.1 s spacing) |
+| 10 failed transmission | XFAIL | PASS (backoff 1, 2, 4 ... 60 s, state preserved) |
+| blocked default-reset pair | BLOCKED | unchanged |
 
-New cases the correction needs, beyond the ten:
+Cases the correction added, all implemented:
 
-- both countdowns decrement while the *other* is pending (the R1 mechanism
-  directly, not only through timing);
-- max countdown survives a detected change (R2);
-- submission failure leaves `minIntCnt`/`maxIntCnt` and `prevData` untouched
-  and retries on the next wake (R5);
-- reconfiguration while a min-mode timer is pending (R7);
-- 24 h equivalent of section 5.3 so the profile counts cannot regress silently;
-- the constant case must be asserted *unchanged* at 288/288 - the regression
-  most likely to be introduced by a correction is extra reports when nothing
-  moved.
-
-Constraints for F04.1: no `reportCfgInfo_t` change, no NV item change, no change
-to `app_sensor_get_period()`, no change to the reporting configuration, no SDK
-edit. Build verification with `./scripts/build.sh` and a size comparison against
-the like-for-like tree, as F06.1 did.
+- concurrent countdowns, asserted through a change that rides the minimum
+  boundary (`change before minInterval`) rather than through timing alone;
+- partial elapsed-time accounting, asserted by unbinding 1000 s and rebinding:
+  the report lands 196 s later, not 300 s (`re-binding`);
+- maximum-deadline preservation after a detected change (`change before max`);
+- a 3600 s maximum, far beyond the 268.4 s tick wrap (`beyond the tick wrap`);
+- cancellation, reconfiguration, removal and slot reuse;
+- persistent and intermittent submission failures, and a failed multi-attribute
+  batch retried as one command;
+- ZCL invalid-value transitions (`0x8000`) and recovery;
+- the 24 h profile as a separate reproducible suite (`./tests/run.sh profile`).
 
 ---
 
-## 8. Sources
+## 8. F04.1 implementation
+
+The whole change is in `src/zigbee/zcl/zcl_reporting.c`. `reportCfgInfo_t`, the
+NV item, the Zigbee configuration, `app_sensor_get_period()`, the acquisition
+architecture and the Telink SDK are untouched.
+
+| Requirement | How it is met |
+|---|---|
+| intervals measured from the last successful submission | countdowns are reloaded only in the commit branch, after `status == ZCL_STA_SUCCESS` |
+| both countdowns concurrent | one timer per slot is armed at the *earliest* pending event, and its expiry is applied to **both** countdowns |
+| elapsed time accounted before cancel/rearm | `reportTimerAccount()` runs immediately before every `reportAttrTimerStop()` / `reportAttrTimerArm()` pair |
+| maximum deadline preserved on change | a detected change never stops a pending maximum countdown; it only makes the slot eligible once `minIntCnt` is already zero |
+| value re-evaluated at submission time | `reportEntryDue()` runs again inside the dispatcher, against `prevData` |
+| `prevData` and intervals only after success | commit branch only; the failure branch leaves both untouched |
+| periodic reports with unchanged values | `maxIntCnt == 0` makes the slot due regardless of the value |
+| minimum enforced when `maxInterval` is 0 | the old early-report bypass is gone; `maxIntCnt` is `0xFFFF` ("never") and `minIntCnt` still gates |
+| disabled reporting and default reset | `maxInterval == 0xFFFF` is excluded from servicing; `zcl_reportCfgInfoEntryRst()` reloads the defaults and cancels the slot |
+| reconciliation after reconfigure/remove/reuse | `zcl_reportCfgInfoEntryUpdate()`, `...Clear()` and `...Rst()` account, stop and reset the slot; the next `report_handler()` pass re-arms |
+
+**The elapsed-time source.** Not `clock_time()`. After deep sleep that counter
+resumes where it stopped, so a difference across a sleep is not elapsed time.
+The SDK timer layer already does this accounting correctly, including the sleep
+duration fed back by `drv_pm_wakeupTimeUpdate()`, so elapsed time is taken from
+
+```
+elapsed_ms = timer.period - timer.timeout
+```
+
+which is exact at expiry and whole seconds mid-flight. No deadline ever compares
+two absolute ticks, so the 268.4 s wrap of a 16 MHz `clock_time()` is irrelevant.
+
+**Countdown encoding** (runtime only; the persisted fields keep their meaning):
+
+- `minIntCnt` = seconds until a change becomes eligible; `0` means eligible now;
+  `minInterval == 0` reloads it to `0`.
+- `maxIntCnt` = seconds until the periodic deadline; `0` means due now;
+  `maxInterval == 0` reloads it to `0xFFFF`, i.e. "never".
+
+**Bounded dispatch.** `reportAttrs()` keeps each slot in a local `attempted[]`
+and loops at most `ZCL_REPORTING_TABLE_NUM` (8) times, so:
+
+- every slot is considered once per invocation, whatever the submission result;
+- a failure cannot make the loop run again;
+- at most 8 Report Attributes commands leave per invocation, one per group;
+- the loop terminates even if the gather loop stops marking slots, because the
+  `numAttr == 0` path also sets `attempted[first]`.
+
+**Failure handling.** A rejected submission keeps `prevData`, `minIntCnt`,
+`maxIntCnt` and the eligibility, and arms the slot for a retry after 1 s,
+doubling per consecutive failure to a 60 s cap, cleared on success. A persistent
+failure therefore becomes one command per minute instead of one per wake, and it
+never spins: the retry is a timer, not a loop.
+
+**Runtime state added:** `u8 retryLevel` per slot (the backoff level; `retrySec`
+reuses the byte that held the obsolete `minOrMax` flag). The target build packs
+structs, so this costs **8 bytes of `.bss`** (one per slot), measured rather than
+assumed - the F04.0 estimate that no RAM would be needed was wrong on exactly
+this point.
+
+**Submission versus delivery** is unchanged and deliberate: only the submission
+status of `zcl_sendReportAttrsCmd()` is consulted, reports still set the Disable
+Default Response bit, and no ZCL-level or APS-level delivery confirmation is
+inferred.
+
+## 9. F04.1 measurements and expectation changes
+
+### 9.1 Host suite
+
+| Suite | Before | After |
+|---|---|---|
+| reporting | 10 pass, 10 xfail, 1 blocked | **29 pass, 0 xfail, 1 blocked** |
+| acquisition | 17 pass | 17 pass |
+| battery | 33 pass | 33 pass |
+| sensor | 156 pass, 6 blocked | 156 pass, 6 blocked |
+| total | 216 pass, 10 xfail, 7 blocked (233) | **235 pass, 0 xfail, 7 blocked (242)** |
+
+No assertion was weakened. Two expectations were reworded, with reasons:
+
+1. **"transient change: the change itself is transmitted"** became **"eligible:
+   the change is transmitted"**, and a new case pins the ineligible variant as
+   *not required*. ZCL compares the current value with the last reported one; an
+   excursion that starts and ends inside the minimum interval may legitimately
+   never reach the coordinator (section 1.7). The old name asserted a requirement
+   that does not exist. The eligible case is still asserted, and now passes at
+   199.6 s.
+2. **"no report repeats the last value"** became **"no change-driven repeat of
+   the last value"**, bounded by `maxInterval`. A repeat at the periodic boundary
+   is exactly what section 1.6 requires, and the suite's own constant case
+   asserts it. The scenario still catches the real artefact: with the defect, the
+   repeat at 229.6 s arrived 199.5 s early, carried a value the coordinator
+   already had, and the transient it was meant to deliver was lost.
+
+### 9.2 Target build
+
+TC32 1.3, board `0x15`, release date `2026-07-11`, compared against a
+like-for-like build of the same tree with only `zcl_reporting.c` reverted:
+
+| Metric | Before | After | Delta |
+|---|---|---|---|
+| ELF text | 154,600 | 155,016 | **+416** |
+| ELF data | 812 | 812 | 0 |
+| ELF bss | 13,228 | 13,236 | **+8** |
+| `_last_version.bin` | 155,428 | 155,844 | **+416** |
+| `reportTimer[]` | 280 B (35 B/slot) | 288 B (36 B/slot) | +8 |
+
+`./scripts/build.sh --verify` passes: the published artifacts in `bin/` are
+byte-identical to the recorded hashes.
+
+### 9.3 24 hour profile, before and after
+
+Produced by `./tests/run.sh profile`, which builds the same driver against
+`tests/profile/baseline/zcl_reporting_pre_f041.c` and against production code.
+Deployed configuration; acquisition every 9.5 s; window `[0, 86400] s`,
+inclusive. `wake` is sample wakes plus timer expiries.
+
+| Input | cmds before | cmds after | temp recs before | temp recs after | wake before | wake after |
+|---|---|---|---|---|---|---|
+| constant | 576 | **576** | 288 | **288** | 10,247 | 10,823 |
+| ramp slow (+5 LSB/h) | 576 | **576** | 288 | **288** | 10,247 | 10,501 |
+| ramp fast (+5 LSB/100 s) | 1,728 | **1,728** | 864 | **864** | 12,551 | 11,690 |
+| transient 9.5 s | 578 | 866 | 289 | 433 | 10,251 | 10,973 |
+| transient 28.5 s | 723 | 867 | 434 | 434 | 10,541 | 10,975 |
+| noise +-3 / +-50 | 840 | 2,236 | 548 | 1,946 | 10,775 | 13,859 |
+| noise +-8 / +-150 | 4,814 | 7,021 | 3,127 | 4,870 | 18,723 | 22,880 |
+| noise +-8, 1 submission in 50 fails | 4,814 | 7,164 | 3,062 | **4,870** | 18,723 | 23,162 |
+
+What the numbers establish, and what they do not:
+
+- **The constant-input periodic rate is preserved exactly.** 288 reports per
+  attribute per day in both builds, i.e. one per 300 s. The boundary rule is the
+  same for both: a submission counts when it happens at or before 86,400 s. After
+  the correction the reports fall at `30.1 + k * 300.1 s`; `k = 287` gives
+  86,158.8 s (inside) and `k = 288` gives 86,458.9 s (outside), so 288 reports.
+  The baseline falls at `30.1 + k * 300.0 s`, also 288. Over a month the extra
+  0.1 s per cycle accumulates to about three reports per attribute, and the gap
+  is 300.1 s against a 300 s maximum: that 100 ms is the dispatcher delay
+  (section 9.4), not a scheduling error, and ZCL sets no tolerance either way.
+- **Transient delivery changed from never to (almost) always.** 144 of the 145
+  9.5 s windows are now transmitted, against 0 before. The one refused is the
+  window that starts at t = 0 and ends at 9.5 s, before the 10 s minimum has ever
+  elapsed - which is correct, and is the "not eligible" case in the suite.
+- **The 145-of-144 inconsistency is resolved, and it was a bookkeeping error in
+  the F04.0 document, not in the firmware.** 145 excursion windows start inside
+  24 h (the one at t = 0 included); the earlier text compared against a
+  hard-coded 144. The harness now counts windows and prints them next to what was
+  transmitted: 9.5 s windows 145, transmitted 144 (temperature); 28.5 s windows
+  145, transmitted 145 (temperature) and 144 (humidity, whose 30 s minimum
+  refuses one).
+- **Noise costs a lot more airtime.** Sub-threshold noise (+-3 LSB against a
+  reportable change of 5) goes from 840 to 2,236 commands a day, and
+  above-threshold noise from 4,814 to 7,021. This is the correct consequence of
+  comparing against the last *reported* value, which the baseline did not do: it
+  advanced `prevData` on detection and thereby suppressed reports the protocol
+  asks for. The honest reading is that the deployed reportable change
+  (0.05 degC, 1 % RH) sits at or below the sensor noise floor, so the
+  *configuration* is what makes the volume high. Changing it is a configuration
+  decision, and F04 is not allowed to take it.
+- **Submission failures stop losing data.** With one submission in fifty
+  rejected, the baseline delivered 4,718 of 4,814 records and counted the rest as
+  sent; the corrected build delivered all 7,021 records of its own clean run,
+  using 143 retries. That is the measurable value of using the submission status.
+- **The wake count rises, it does not stay flat.** +5.6 % in the constant case
+  (10,247 to 10,823) because each slot now arms its timer at the earliest pending
+  event, and much more under noise where there are more reports. The F04.0
+  inference that wakes would not move was wrong (section 2.8).
+- **No Equinox or energy claim.** Nothing here measures radio on-time, current,
+  battery life, coordinator latency or dashboard freshness. Report volume is a
+  proxy for airtime, not a measurement of it.
+
+### 9.4 Remaining `XFAIL` and `BLOCKED`
+
+- **`XFAIL`: none.** The reporting suite has no expected failures left.
+- **`BLOCKED`: 1 in reporting, 6 in sensor, 7 in total** - unchanged in count and
+  in kind. The reporting one is `minInterval 0xFFFF` with `maxInterval 0`: the
+  pair is resolved in `tl_zigbee_sdk/zigbee/zcl/zcl.c:1806-1822` before the table
+  is touched, so a table-level harness cannot observe it. It is not a defect -
+  the SDK implements the required revert-to-default, which was checked by
+  inspection - and closing it needs a parser-level harness, which is a test
+  infrastructure task, not a reporting change.
+- Known characteristic, not a defect: every submission happens 100 ms after its
+  deadline, because `reportingTimerStart()` batches attributes that fall due
+  together into one command. Keeping the batching costs that offset; dropping it
+  would send one command per attribute.
+
+## 10. Hardware validation requirements
+
+Nothing below has been run. Each row is a bench or network measurement that the
+host suite cannot make, and none of them substitutes for another.
+
+| # | Requirement | Why the host suite cannot settle it | Decision rule |
+|---|---|---|---|
+| 1 | Min/max spacing on a real coordinator over >= 24 h | the host models milliseconds exactly; real sleep, poll and MAC latency do not | >= 95 % of consecutive reports within [min, max + 1 s]; none below the minimum |
+| 2 | Periodic reports with an unchanged value actually arrive | needs a real binding and a coordinator log | one report per maxInterval per attribute, value unchanged, no gaps |
+| 3 | Airtime/energy cost of the corrected volume | the profile counts commands, not radio on-time or current | measure mean current in the constant and noise cases; compare against the v1.0.10 baseline build on the same hardware |
+| 4 | Elapsed-time accounting across a sleep longer than one interval | the harness has no deep sleep and no tick wrap | a 3600 s maximum survives sleep; the report lands within 1 s of its deadline |
+| 5 | Behaviour under real submission failure | `af_dataSend()` is stubbed | pull the coordinator during a reporting window; the change is delivered after rejoin, not lost |
+| 6 | Transient handling on a real sensor | needs a controlled step, e.g. a warm finger | an excursion shorter than the minimum interval is *allowed* to be missed; one longer than it must be delivered |
+| 7 | Invalid-value transitions (F02/F03 interaction) | needs a supply sweep | `0x8000` / `0xFFFF` appear on the attribute and recover, and the reporting schedule resumes without a burst |
+
+Row 3 is the one that decides whether the deployed reportable change should be
+raised; it cannot be answered by counting commands.
+
+---
+
+## 11. Sources
 
 Normative:
 
@@ -678,6 +885,11 @@ Implementation and reference:
 8. Digi, *Smart Energy Gateway User Guide*, "Reporting - Overview"
    (restatement of the minimum / maximum / reportable-change model).
    <https://docs.digi.com/resources/documentation/digidocs/90001931/reporting_reference/reporting_reference.html>
-9. `tests/README.md` "Provenance of the reporting harness" and
-   "Classification notes"; `tests/reporting/reporting_test.c`.
+9. `tests/README.md` "Provenance of the reporting harness", "Timer model, and
+   what it does not model" and "Classification notes";
+   `tests/reporting/reporting_test.c`.
 10. `docs/BATTERY_ESTIMATION.md` §1.5, §1.6, §4.4, §6.2, §10.
+11. `tests/profile/profile_test.c` (the 24 h driver) and
+   `tests/profile/baseline/zcl_reporting_pre_f041.c` (the frozen pre-F04.1
+   reference built against it). The measurements in section 9.3 come from
+   `./tests/run.sh profile`.

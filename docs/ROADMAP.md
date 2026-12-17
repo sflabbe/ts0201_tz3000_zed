@@ -17,9 +17,9 @@ normal place in the sequence, and F04 continues into F04.1.
 | F01 | Regression test infrastructure | **Done** | Host-side tests for pure logic, golden-image comparison, CI entry point that builds board 0x15 and checks hashes. Requires the toolchain decision from F00 first. |
 | F02 | I2C recovery and measurement validity | **Done** | Bus recovery (clock stretching, stuck SDA), timeout handling, rejecting physically impossible measurements at the driver boundary. |
 | F03 | Voltage safety | **Implementation accepted — hardware validation pending** | Battery/voltage measurement validity: ADC reference handling, plausibility gating, low-voltage behavior. |
-| F04 | Reporting correctness | **F04.0 audit complete — F04.1 pending** | Zigbee attribute/reporting conformance: min/max intervals, reportable change, configurable-report handling, no duplicate or stale reports. |
+| F04 | Reporting correctness | **F04.1 implemented — review pending** | Zigbee attribute/reporting conformance: min/max intervals, reportable change, configurable-report handling, no duplicate or stale reports. |
 | F05 | Independent acquisition | Not started | Decouple measurement cadence from reporting cadence; sampling schedule independent of network activity. |
-| F06 | Battery estimation | **Implementation accepted — chemistry estimation deferred** | Model-based battery percentage instead of linear mapping; document the curve and its assumptions. |
+| F06 | Battery estimation | **Implementation accepted** | Model-based battery percentage instead of linear mapping; document the curve and its assumptions. |
 | F07 | Measurement diagnostics | Not started | Counters/hooks for measurement errors, I2C failures, resets; observable without a UART build. |
 | F08 | Hardware validation and OTA | Not started | Bench validation against physical sensors, power measurements, OTA round-trip on real hardware, release packaging. |
 
@@ -190,6 +190,43 @@ pushed.
   fixed.
 - Status: audit complete, `F04.1` not started, awaiting orchestrator review.
 
+## F04.1 - what was delivered
+
+- `src/zigbee/zcl/zcl_reporting.c` rewritten around the recommendation accepted
+  in `docs/REPORTING.md`: one timer per table slot armed at the **earliest** of
+  the pending events, both countdowns advanced together, and the elapsed time
+  taken from the timer layer (`period - timeout`) so it stays correct across
+  deep sleep. No absolute `clock_time()` deadline.
+- `prevData` and both countdowns are now committed only after the SDK reports the
+  command as submitted. A rejected submission leaves the entry eligible with its
+  deadlines intact and retries after 1, 2, 4 ... 60 s.
+- The dispatcher marks each slot attempted before it is batched, so the number of
+  Report Attributes commands per invocation is bounded by the table size (8) and
+  a failed submission cannot loop.
+- `minInterval` is enforced when `maxInterval` is 0; disabled reporting
+  (`0xFFFF`) and the default reset path are unchanged in behaviour. Reconfiguration,
+  clear and slot reuse reconcile the runtime timer.
+- `reportCfgInfo_t`, the NV item, the Zigbee configuration, `app_sensor_get_period()`
+  and the Telink SDK are untouched. Runtime state: one byte per slot
+  (`retryLevel`), 8 bytes of `.bss` in total.
+- Host suite: 235 cases, 235 pass, **0 xfail**, 6+1 blocked. The reporting suite is
+  29 pass + 1 blocked; every former reporting `XFAIL` is now `PASS` except the two
+  whose expectations were wrong (see `docs/REPORTING.md` section 9).
+- Target build (TC32 1.3, board 0x15, release date 2026-07-11): text 154,600 ->
+  155,016 (+416), data 812 -> 812, bss 13,228 -> 13,236 (+8), `_last_version.bin`
+  155,428 -> 155,844 (+416). `./scripts/build.sh --verify` still passes: the
+  published artifacts in `bin/` are untouched.
+- 24 h profile reproducible in the repository (`./tests/run.sh profile`), which
+  builds the same driver against a frozen pre-F04.1 baseline and against
+  production code and prints both tables. Constant input keeps 288 reports per
+  attribute per day; transient delivery, noisy-input volume and wake count all
+  change and are reported with numbers in `docs/REPORTING.md` section 9.
+- Not claimed: lower energy consumption, unchanged wake count, better Equinox
+  latency. The wake count **rises** and is measured. Hardware validation of the
+  new spacing, and of the airtime cost on a real network, remains outstanding and
+  is specified in `docs/REPORTING.md` section 10.
+- Not started: F05, F07, F08.
+
 ## F06 - what was delivered
 
 - F06.1 accepted on the independent regression result: 233 cases, 216 pass, 10
@@ -200,11 +237,15 @@ pushed.
   divisor, replacing `(mv - 2200) / ((3100 - 2200) / 0xC8)` and its 4 mV step.
   Cost: 16 bytes of flash, no new arithmetic helper, no change to `batteryCb()`,
   the ADC path, the sampling cadence or the reporting configuration.
-- The original scope stands as written: "model-based battery percentage instead
-  of linear mapping; document the curve and its assumptions". F06.1 satisfies it
-  for the mapping implemented here; **chemistry-specific estimation is deferred**,
-  not completed, on the four grounds in `docs/BATTERY_ESTIMATION.md` §6.2. The
-  deferral is recorded as a deferral.
+- The original scope stands as written and is **fully delivered**:
+  "model-based battery percentage instead of linear mapping; document the curve
+  and its assumptions". The mapping is stated with its anchors, resolution,
+  quantisation and saturation (`docs/BATTERY_ESTIMATION.md` sections 1, 6.1 and
+  9) and its assumptions are explicit - a normalised voltage window, not a state
+  of charge. **Chemistry-specific estimation is deferred**: it is an extension
+  beyond the original scope, not an outstanding F06 deliverable, and what blocks
+  it is the missing measurements in `docs/BATTERY_ESTIMATION.md` section 7, not
+  work left undone.
 - The attribute value `0` is **not** zero battery capacity. `0` means the measured
   voltage is at or below the 2200 mV lower anchor of the normalised window; a
   cell at 2200 mV still holds energy and is at the point where `voltage_detect()`

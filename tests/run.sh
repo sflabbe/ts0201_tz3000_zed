@@ -80,13 +80,32 @@ suite_sensor() {
 	"$build/sensor"
 }
 
+# The 24 h profile is a measurement, not a gate: the same driver is built twice,
+# once against the frozen pre-F04.1 baseline and once against production code, so
+# the two profiles can be compared on identical input.
+suite_profile() {
+	profile_src="$(native "$repo/tests/profile/profile_test.c")"
+	baseline="$(native "$repo/tests/profile/baseline/zcl_reporting_pre_f041.c")"
+
+	"$cc" $common -Itests/mock \
+		"-DZCL_REPORTING_C=\"$baseline\"" \
+		"$profile_src" -o "$build/profile_baseline" || return 2
+	"$cc" $common -Itests/mock \
+		"-DZCL_REPORTING_C=\"$zcl_reporting\"" \
+		"$profile_src" -o "$build/profile" || return 2
+
+	"$build/profile_baseline" "F04.0 baseline (before)" || return 2
+	"$build/profile" "F04.1 production (after)" || return 2
+	return 0
+}
+
 echo "compiler: $cc ($("$cc" --version 2>&1 | head -1))"
 
 selected="${1:-all}"
 case "$selected" in
-	all|reporting|acquisition|battery|sensor) ;;
+	all|reporting|acquisition|battery|sensor|profile) ;;
 	*)
-		echo "run.sh: unknown suite '$selected' (all|reporting|acquisition|battery|sensor)" >&2
+		echo "run.sh: unknown suite '$selected' (all|reporting|acquisition|battery|sensor|profile)" >&2
 		exit 2
 		;;
 esac
@@ -94,7 +113,7 @@ esac
 failed=""
 not_built=""
 
-for name in reporting acquisition battery sensor; do
+for name in reporting acquisition battery sensor profile; do
 	if [ "$selected" != "all" ] && [ "$selected" != "$name" ]; then
 		continue
 	fi

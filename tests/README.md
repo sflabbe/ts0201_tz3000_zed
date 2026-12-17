@@ -4,7 +4,7 @@ One command, host compiler only:
 
 ```sh
 ./tests/run.sh            # all suites
-./tests/run.sh reporting  # one suite: reporting, acquisition, battery, sensor
+./tests/run.sh reporting  # one suite: reporting, acquisition, battery, sensor, profile
 CC=clang ./tests/run.sh   # another compiler
 ```
 
@@ -35,36 +35,68 @@ dependencies are stubbed.
 | `acquisition` | `src/app_sensor.c`, `src/zigbee/zcl/zcl_reporting.c`, `src/sensors/cht8305.c` | `tests/mock/stub.c` |
 | `battery` | `src/app_battery.c` (included; `get_battery_level()` is static) | `tests/battery/mock/` |
 | `sensor` | `src/sensors/cht8305.c` (own device model), `src/app_sensor.c` (I2C and supply model), `src/app_on_off.c` (APS/ZCL command model) | `tests/mock/stub.c` |
+| `profile` | `src/zigbee/zcl/zcl_reporting.c`, **and** the frozen pre-F04.1 baseline `tests/profile/baseline/zcl_reporting_pre_f041.c`, built as two separate binaries | `tests/mock/zcl_include.h`, scheduler in `profile_test.c` |
 
 Nothing under `src/` was modified. Sources are read only.
+
+`profile` is a measurement, not a gate. It runs a 24 h simulation of the deployed
+configuration (temperature 10/300/5, humidity 30/300/100, acquisition 9.5 s) over
+seven input traces plus one with injected submission failures, and prints
+acquisitions, sample wakes, timer wakes, total wakes, commands, records, failures
+and the temperature spacing. `run.sh` builds the same driver twice - once against
+`src/` and once against the frozen baseline - and prints both tables, so "before"
+and "after" are produced by the same code path on identical input. Do not edit the
+baseline file to track changes in `src/`; it is the reference side of the
+comparison.
 
 ### Provenance of the reporting harness
 
 `tests/reporting/reporting_test.c` reuses the supplied `reporting_harness.zip`:
 the same millisecond event loop (`ev_on_timer`/`ev_unon_timer`/`ev_timer_exist`
-with a `report_handler()` call on every wake, as `app_task()` does), the same
-mock header, and the same six scenarios, which reproduce the supplied numbers
-exactly:
+with a `report_handler()` call on every wake, as `app_task()` does) and the same
+mock header. The six supplied scenarios are still there, and since F04.1 they
+produce the corrected numbers:
 
-| Scenario | Reports (s) |
-|---|---|
-| A 30/300 constant | 30.1, 330.1, 630.1, 930.1 |
-| B 30/300 step at 323 | 30.1, 353.1, 653.1 |
-| C 30/300 step at 199 | 30.1, 229.6, 529.6 |
-| D 300/3600 step at 3890 | 300.1, 4190.1, 7790.1 |
-| E 30/300 up 199, back 215 | 30.1, 229.6, 529.6 |
-| F max 0 / min 60, step at 19 | 0.1, 19.1 |
+| Scenario | Reports before F04.1 (s) | Reports now (s) |
+|---|---|---|
+| A 30/300 constant | 30.1, 330.1, 630.1, 930.1 | 30.1, 330.2, 630.3, 930.4 |
+| B 30/300 step at 323 | 30.1, 353.1, 653.1 | 30.1, 323.1, 623.2 |
+| C 30/300 step at 199 | 30.1, 229.6, 529.6 | 30.1, 199.6, 499.7 |
+| D 300/3600 step at 3890 | 300.1, 4190.1, 7790.1 | 300.1, 3890.1, 7490.2 |
+| E 30/300 up 199, back 215 | 30.1, 229.6, 529.6 | 30.1, 199.6, 229.7, 529.8 |
+| F max 0 / min 60 | 0.1, 19.1 | 60.1 (and 120.2 with a second change) |
 
-The harness was extended only where the supplied one could not express a
-required case: more than one attribute (the mock attribute table), and the
-status returned by `zcl_sendReportAttrsCmd()` (failed transmission).
+Every difference is the dispatcher's fixed 100 ms plus the interval that is now
+measured from the last submission. Scenario A gains 0.1 s per cycle because the
+report is submitted 100 ms after its countdown reaches zero; the *rate* is
+unchanged (288 per attribute per day over 24 h, see `profile`).
 
 `pvvx_reporting_harness.zip` was inspected and run against the same production
-file as a comparative reference. With `minInterval` 30 s and continuous
-changes, pvvx `app_chk_report()` reported every 30 s; the Slacky path spaces
-the same reports 38 s apart, and 19 s apart for `minInterval` 10 s -- i.e. about
-twice the configured minimum. It is a comparison only: no pvvx code is linked
-into this suite and none was imported into the firmware.
+file as a comparative reference before F04.1. It is a comparison only: no pvvx
+code is linked into this suite and none was imported into the firmware.
+
+### Timer model, and what it does not model
+
+The harness follows `tl_zigbee_sdk/proj/os/ev_timer.c` rather than approximating
+it: `ev_on_timer()` sets `period` and `timeout` to the requested duration, and
+every advance of the simulated clock counts `timeout` down. The production code
+derives partial elapsed time from `period - timeout`, so a mock that left
+`timeout` at zero could not exercise the accounting at all.
+
+Not modelled, and therefore not asserted:
+
+- deep sleep itself: the harness advances a monotonic millisecond clock, so the
+  hardware 16 MHz `clock_time()` wrap (268.4 s) is not reproduced. The property
+  that matters is tested instead - every deadline is armed as a *relative*
+  timeout, and one case uses a 3600 s interval, far beyond the wrap;
+- poll jitter, retransmissions, APS fragmentation, NWK buffer pressure as seen by
+  a real `af_dataSend()`;
+- NV persistence across a reboot (`zcl_reportingTab_restore()` is stubbed to
+  "no saved table");
+- the normalisation performed by `zcl_parseInConfigReportCmd()` before the table
+  is written, which is why the default-reset pair is `BLOCKED` rather than tested;
+- the fixed 100 ms dispatcher delay, which is modelled exactly but is a property
+  of `reportingTimerStart()`, not of the specification.
 
 ## Classification notes
 
@@ -73,22 +105,28 @@ the SDK and vendor documentation before being classified:
 
 - `minInterval` 0: no minimum limit; `maxInterval` `0xFFFF`: no reports for the
   attribute; `maxInterval` 0 with `minInterval` != `0xFFFF`: no periodic
-  reporting, change-driven reporting stays operational; reportable change 0:
-  any change triggers. See `tl_zigbee_sdk/zigbee/zcl/zcl.h:395-398`, and the
-  ZCL text as reproduced by the Espressif ESP Zigbee SDK (3.2, "Zigbee ZCL
-  General Report") and NXP JNUG3132 Appendix B.3.
-- `maxInterval` 0 with `minInterval` 60 is `XFAIL`: ZCL defines the minimum
-  reporting interval as the minimum interval between issuing reports and only
-  the periodic mechanism is disabled by `maxInterval` 0.
+  reporting, change-driven reporting stays operational and the minimum interval
+  still spaces it; reportable change 0: any change triggers. See
+  `tl_zigbee_sdk/zigbee/zcl/zcl.h:391-397`, and the ZCL text as reproduced by
+  the Espressif ESP Zigbee SDK (3.2, "Zigbee ZCL General Report") and NXP
+  JNUG3132 Appendix B.3.
 - `minInterval` `0xFFFF` with `maxInterval` 0 is `BLOCKED`: the ZCL parser
-  (`tl_zigbee_sdk/zigbee/zcl/zcl.c`) normalises that pair before the table is
-  written, so table-level behaviour is not the deployed one.
-- Recorded, not classified: the initial `prevData` copy in
-  `zcl_reportCfgInfoEntryUpdate()` is commented out
-  (`zcl_reporting.c:235-236`), so the first report is delayed by
-  `minInterval`; and a single-cluster reporting configuration makes
-  `app_sensor_get_period()` fall back to the configured period because the
-  missing cluster contributes 0 to the `min()`.
+  (`tl_zigbee_sdk/zigbee/zcl/zcl.c:1806-1822`) normalises that pair before the
+  table is written, so table-level behaviour is not the deployed one. Closing it
+  needs a parser-level harness, not a reporting change.
+- Recorded, still unchanged: the initial `prevData` copy in
+  `zcl_reportCfgInfoEntryUpdate()` is commented out, so the first report after a
+  configuration is due at `minInterval` rather than at `maxInterval` - a
+  deliberate choice kept from upstream, and asserted by the "entry reused" case;
+  and a single-cluster reporting configuration makes `app_sensor_get_period()`
+  fall back to the configured period because the missing cluster contributes 0
+  to the `min()`.
+- Two F04.0 `XFAIL` expectations were wrong and were reworded rather than
+  converted: a transient that disappears before the minimum interval elapses is
+  not required to be delivered (`transient change, not eligible`), and "no report
+  repeats the last value" is only true below the maximum interval, because the
+  periodic report repeats it by design (`no change-driven repeat`). Both are
+  justified in `docs/REPORTING.md` section 9.
 
 ## Measurement validity (F02)
 

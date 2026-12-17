@@ -195,6 +195,13 @@ typedef struct ev_timer_event_t {
 #define ZCL_FRAME_SERVER_CLIENT_DIR 1
 #define ZCL_FRAME_CLIENT_SERVER_DIR 1
 #define NV_SUCC                     0
+
+/* ZCL status values (zcl_const.h). Only the ones the production translation
+ * units under test compare against are provided. */
+#define ZCL_STA_SUCCESS                     0x00
+#define ZCL_STA_FAILURE                     0x01
+#define ZCL_STA_INSUFFICIENT_SPACE          0x89
+#define ZCL_STA_NOT_FOUND                   0x8b
 #define ZB_EXCEPTION_POST(x)
 #define SYS_EXCEPTTION_ZB_ZCL_ENTRY 0
 

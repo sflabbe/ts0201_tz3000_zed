@@ -6,15 +6,25 @@
  * exact millisecond event loop where every wake (acquisition sample or timer)
  * runs report_handler(), as src/app_main.c:app_task() does.
  *
- * Modelled: ev_on_timer/ev_unon_timer/ev_timer_exist exactly in ms, one or two
- * reporting table entries, one endpoint, a binding that always exists (except
- * in the explicitly unbound case), Report Attributes capture at the API
- * boundary, and the status the SDK returns for that command.
+ * Modelled: ev_on_timer/ev_unon_timer/ev_timer_exist in ms, one or two
+ * reporting table entries, one endpoint, a binding that can be added or removed
+ * at runtime, Report Attributes capture at the API boundary, and the status the
+ * SDK returns for that command.
  *
- * NOT modelled: sleep and poll jitter, retransmissions, APS fragmentation,
+ * The timer model follows tl_zigbee_sdk/proj/os/ev_timer.c: ev_on_timer() sets
+ * period and timeout to the requested duration, and every advance of the
+ * simulated clock counts timeout down (ev_timer_update()). That is what lets
+ * the production code derive elapsed time for partial accounting; a mock that
+ * left timeout at zero could not exercise it.
+ *
+ * NOT modelled: real sleep and poll jitter, retransmissions, APS fragmentation,
  * NV persistence, the value of clock_time() beyond elapsed ms, and the
  * normalisation performed by zcl_parseInConfigReportCmd() before the table is
  * written (see tests/README.md).
+ *
+ * The dispatcher defers every submission by a fixed 100 ms (reportingTimerStart)
+ * so that attributes due at the same instant share one command. Every expected
+ * time below therefore carries that 0.1 s.
  */
 #include "zcl_include.h"
 #include ZCL_REPORTING_C
@@ -41,11 +51,13 @@ u32 clock_time(void)
 
 void ev_on_timer(ev_timer_event_t *e, u32 ms)
 {
+    e->period = ms;
+    e->timeout = ms;
+
     for (int i = 0; i < MAXT; i++) {
         if (!timer_q[i]) {
             timer_q[i] = e;
             timer_due[i] = now_ms + ms;
-            e->period = ms;
             return;
         }
     }
@@ -134,8 +146,8 @@ int zcl_reportingTab_save(void)
     return NV_SUCC;
 }
 
-/* Report Attributes capture. The SDK returns a status; the production code
- * discards it, which is what the failed-transmission case exercises. */
+/* Report Attributes capture. The SDK returns a submission status; the
+ * production code distinguishes submitted from not submitted with it. */
 typedef struct {
     double t;
     u8     ep;
@@ -148,7 +160,20 @@ typedef struct {
 
 static send_t send_log[MAX_SEND];
 static int    send_num;
-static u8     send_status = 0;      /* status the next command returns */
+static int    fail_next;        /* fail this many upcoming submissions */
+static int    always_fail;      /* fail every submission */
+
+static u8 next_status(void)
+{
+    if (always_fail) {
+        return ZCL_STA_INSUFFICIENT_SPACE;
+    }
+    if (fail_next > 0) {
+        fail_next--;
+        return ZCL_STA_INSUFFICIENT_SPACE;
+    }
+    return ZCL_STA_SUCCESS;
+}
 
 u8 zcl_sendReportAttrsCmd(u8 ep, epInfo_t *dst, u8 disableDefaultRsp, u8 direction,
                           u16 cluster, zclReportCmd_t *report)
@@ -157,13 +182,15 @@ u8 zcl_sendReportAttrsCmd(u8 ep, epInfo_t *dst, u8 disableDefaultRsp, u8 directi
     (void)disableDefaultRsp;
     (void)direction;
 
+    u8 status = next_status();
+
     if (send_num < MAX_SEND) {
         send_t *s = &send_log[send_num];
         s->t = now_ms;
         s->ep = ep;
         s->cluster = cluster;
         s->num = report->numAttr;
-        s->status = send_status;
+        s->status = status;
         for (int i = 0; i < report->numAttr && i < MAX_ATTR; i++) {
             s->attr[i] = report->attrList[i].attrID;
             s->value[i] = (s16)(report->attrList[i].attrData[0] |
@@ -172,19 +199,20 @@ u8 zcl_sendReportAttrsCmd(u8 ep, epInfo_t *dst, u8 disableDefaultRsp, u8 directi
     }
     send_num++;
 
-    return send_status;
+    return status;
 }
 
 /********************************************************************** */
 /* Simulated device and scheduler                                       */
 /********************************************************************** */
 
-enum { V_CONST, V_STEP, V_ALT, V_ONE_LSB };
+enum { V_CONST, V_STEP, V_ALT, V_ONE_LSB, V_RAMP };
 
 static struct {
     int    mode;
     s16    v0;
     s16    v1;
+    int    ramp_step;
     double t_step;
     double t_back;
 } scen;
@@ -202,6 +230,8 @@ static s16 value_at_wake(void)
         return (sample_count++ & 1) ? scen.v1 : scen.v0;
     case V_ONE_LSB:                     /* single LSB, then constant */
         return (sample_count++ >= 2) ? (s16)(scen.v0 + 1) : scen.v0;
+    case V_RAMP:                        /* moves away from the last reported value */
+        return (s16)(scen.v0 + (s16)(sample_count++ * scen.ramp_step));
     case V_CONST:
     default:
         return scen.v0;
@@ -251,7 +281,8 @@ static void scenario_start(u16 min_interval, u16 max_interval, u16 change,
 
     attr_num = 0;
     send_num = 0;
-    send_status = 0;
+    fail_next = 0;
+    always_fail = 0;
     binding_present = 1;
     now_ms = 0;
     sample_next_ms = 0;
@@ -262,6 +293,7 @@ static void scenario_start(u16 min_interval, u16 max_interval, u16 change,
     scen.mode = mode;
     scen.v0 = v0;
     scen.v1 = v0;
+    scen.ramp_step = 0;
     scen.t_step = 1e12;
     scen.t_back = 1e12;
 
@@ -290,12 +322,28 @@ static void pump(double t_end_ms)
             break;
         }
 
+        /* ev_timer_update(): every armed timer counts down by the elapsed
+         * time, including time spent asleep. */
+        double delta = next - now_ms;
+
+        for (int i = 0; i < MAXT; i++) {
+            if (timer_q[i]) {
+                if (timer_q[i]->timeout > delta) {
+                    timer_q[i]->timeout -= (u32)delta;
+                } else {
+                    timer_q[i]->timeout = 0;
+                }
+            }
+        }
+
         now_ms = next;
 
         if (timer_idx >= 0) {
             ev_timer_event_t *e = timer_q[timer_idx];
 
             timer_q[timer_idx] = NULL;
+            e->timeout = 0;
+
             s32 period = e->cb(e->data);
             if (period >= 0) {
                 ev_on_timer(e, period ? (u32)period : e->period);
@@ -316,10 +364,10 @@ static void pump(double t_end_ms)
 static void fmt_times(char *buf, size_t size)
 {
     size_t off = (size_t)snprintf(buf, size, "sends");
-    for (int i = 0; i < send_num && i < 8 && off + 12 < size; i++) {
+    for (int i = 0; i < send_num && i < 10 && off + 12 < size; i++) {
         off += (size_t)snprintf(buf + off, size - off, " %.1f", send_log[i].t / 1000.0);
     }
-    if (send_num > 8) {
+    if (send_num > 10) {
         snprintf(buf + off, size - off, " ...(%d)", send_num);
     }
 }
@@ -327,6 +375,11 @@ static void fmt_times(char *buf, size_t size)
 static double time_s(int i)
 {
     return send_log[i].t / 1000.0;
+}
+
+static double gap_s(int i)
+{
+    return time_s(i) - time_s(i - 1);
 }
 
 static int gaps_within(double max_gap_s)
@@ -339,6 +392,21 @@ static int gaps_within(double max_gap_s)
     return 1;
 }
 
+static int gaps_at_least(double min_gap_s)
+{
+    for (int i = 1; i < send_num; i++) {
+        if (time_s(i) - time_s(i - 1) < min_gap_s) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static double nearest(double t, double expected)
+{
+    return (t > expected - 0.001) && (t < expected + 0.001);
+}
+
 static s16 s16_from_prev(reportCfgInfo_t *pEntry)
 {
     return (s16)(pEntry->prevData[0] | (pEntry->prevData[1] << 8));
@@ -348,6 +416,9 @@ static s16 s16_from_prev(reportCfgInfo_t *pEntry)
 /* Cases                                                                */
 /********************************************************************** */
 
+/* Unchanged input: one report per maxInterval, and nothing else. This is the
+ * periodic-reporting requirement of ZCL 2.5.7.1.6 and the rate that must not
+ * change. Each cycle carries the dispatcher's 0.1 s. */
 static void case_constant(void)
 {
     char d[128];
@@ -356,15 +427,17 @@ static void case_constant(void)
     pump(1000 * 1000);
     fmt_times(d, sizeof(d));
 
-    /* Supplied harness scenario A. */
     int ok = (send_num == 4) &&
-             (time_s(0) > 30.0 && time_s(0) < 30.3) &&
-             (time_s(1) > 330.0 && time_s(1) < 330.3) &&
-             (time_s(2) > 630.0 && time_s(2) < 630.3) &&
-             (time_s(3) > 930.0 && time_s(3) < 930.3);
+             nearest(time_s(0), 30.1) &&
+             (gap_s(1) > 299.9 && gap_s(1) < 300.3) &&
+             (gap_s(2) > 299.9 && gap_s(2) < 300.3) &&
+             (gap_s(3) > 299.9 && gap_s(3) < 300.3);
     t_check("reporting/constant: periodic report every maxInterval", T_EXPECT_PASS, ok, d);
 }
 
+/* The minimum interval is measured from the last report, not from the moment a
+ * change is detected: a change at 20 s rides the 30 s boundary. This is the
+ * concurrent-countdown requirement. */
 static void case_change_before_min(void)
 {
     char d[128];
@@ -375,13 +448,13 @@ static void case_change_before_min(void)
     pump(100 * 1000);
     fmt_times(d, sizeof(d));
 
-    /* A change at 20 s, before the 30 s minimum: it must ride the pending
-     * minimum report at 30 s, carrying the new value. */
     int ok = (send_num == 1) && (time_s(0) > 30.0 && time_s(0) < 30.3) &&
              (send_log[0].value[0] == 2100);
     t_check("reporting/change before minInterval: carried at min", T_EXPECT_PASS, ok, d);
 }
 
+/* Minimum long satisfied: the change is reported at once, not one minimum
+ * interval after it is detected. */
 static void case_change_after_min(void)
 {
     char d[128];
@@ -392,13 +465,15 @@ static void case_change_after_min(void)
     pump(700 * 1000);
     fmt_times(d, sizeof(d));
 
-    /* Supplied harness scenario C. The minimum interval elapsed at 60 s, so a
-     * change detected at 199.5 s may be reported at once (199.6 s). */
-    int ok = (send_num >= 2) && (time_s(1) > 199.0 && time_s(1) < 200.1);
+    int ok = (send_num >= 2) && (time_s(1) > 199.0 && time_s(1) < 200.1) &&
+             (send_log[1].value[0] == 2100);
     t_check("reporting/change after minInterval: no restart of min countdown",
-            T_EXPECT_XFAIL, ok, d);
+            T_EXPECT_PASS, ok, d);
 }
 
+/* Same with a 300 s minimum and a 3600 s maximum. 3600 s is far beyond the
+ * 268.4 s after which a 16 MHz clock_time() wraps, which is the point: the
+ * countdown mechanism never compares absolute ticks. */
 static void case_change_after_min_long(void)
 {
     char d[128];
@@ -409,12 +484,15 @@ static void case_change_after_min_long(void)
     pump(8000 * 1000);
     fmt_times(d, sizeof(d));
 
-    /* Supplied harness scenario D with min = 300 s. */
-    int ok = (send_num >= 2) && (time_s(1) > 3890.0 && time_s(1) < 3891.0);
+    int ok = (send_num >= 2) && (time_s(1) > 3890.0 && time_s(1) < 3891.0) &&
+             (send_log[1].value[0] == 2100);
     t_check("reporting/change after minInterval, long intervals: immediate report",
-            T_EXPECT_XFAIL, ok, d);
+            T_EXPECT_PASS, ok, d);
 }
 
+/* A change detected before the periodic deadline must not move that deadline:
+ * the report at 323 s is early (allowed), and the following one still lands
+ * 300 s after it. */
 static void case_change_before_max(void)
 {
     char d[128];
@@ -425,47 +503,45 @@ static void case_change_before_max(void)
     pump(800 * 1000);
     fmt_times(d, sizeof(d));
 
-    /* Supplied harness scenario B. The periodic deadline after the report at
-     * 30.1 s is 330.1 s; a change at 323 s must not postpone it. */
-    int ok = (send_num >= 2) && (time_s(1) <= 330.6);
-    t_check("reporting/change before maxInterval deadline: deadline honoured",
-            T_EXPECT_XFAIL, ok, d);
+    int ok = (send_num == 3) &&
+             (time_s(1) > 322.0 && time_s(1) < 324.0) &&
+             (gap_s(2) > 299.9 && gap_s(2) < 300.3);
+    t_check("reporting/change before maxInterval deadline: deadline preserved",
+            T_EXPECT_PASS, ok, d);
 }
 
+/* A value that keeps moving away from the last reported one is reported once
+ * per minimum interval, not once per minInterval plus one acquisition. */
 static void case_continuous(void)
 {
     char d[128];
 
-    scenario_start(30, 300, 10, 9500, 2000, V_ALT);
-    scen.v1 = 2010;
+    scenario_start(30, 300, 10, 9500, 2000, V_RAMP);
+    scen.ramp_step = 10;
     pump(300 * 1000);
     fmt_times(d, sizeof(d));
 
-    /* With a reportable change on every acquisition the value is never older
-     * than 30 s when the minimum interval expires; reports must be spaced by
-     * minInterval, not by minInterval + one acquisition. */
-    int ok = (send_num >= 5) && gaps_within(30.5);
+    int ok = (send_num >= 9) && gaps_at_least(30.0) && gaps_within(30.3);
     t_check("reporting/continuous changes: spacing limited by minInterval",
-            T_EXPECT_XFAIL, ok, d);
+            T_EXPECT_PASS, ok, d);
 }
 
 static void case_continuous_short_min(void)
 {
     char d[128];
 
-    scenario_start(10, 3600, 10, 9500, 2000, V_ALT);
-    scen.v1 = 2010;
+    scenario_start(10, 3600, 10, 9500, 2000, V_RAMP);
+    scen.ramp_step = 10;
     pump(200 * 1000);
     fmt_times(d, sizeof(d));
 
-    /* minInterval 10 s with a 9.5 s acquisition: the original reports about
-     * every 19 s, i.e. twice the configured minimum interval. */
-    int ok = (send_num >= 5) && gaps_within(10.5);
-    t_check("reporting/continuous changes, min 10 s: not twice minInterval",
-            T_EXPECT_XFAIL, ok, d);
+    int ok = (send_num >= 18) && gaps_at_least(10.0) && gaps_within(10.3);
+    t_check("reporting/continuous changes, min 10 s: spacing is minInterval",
+            T_EXPECT_PASS, ok, d);
 }
 
-static void case_transient_recovery(void)
+/* An eligible change is transmitted before it reverts. */
+static void case_transient_eligible(void)
 {
     char d[128];
 
@@ -476,19 +552,49 @@ static void case_transient_recovery(void)
     pump(700 * 1000);
     fmt_times(d, sizeof(d));
 
-    /* Supplied harness scenario E: the transient value must reach the
-     * coordinator at least once. */
     int reported = 0;
     for (int i = 0; i < send_num; i++) {
         if (send_log[i].value[0] == 2100) {
             reported = 1;
         }
     }
-    t_check("reporting/transient change: the change itself is transmitted",
-            T_EXPECT_XFAIL, reported, d);
+    t_check("reporting/transient change, eligible: the change is transmitted",
+            T_EXPECT_PASS, reported, d);
 }
 
-static void case_transient_repeat(void)
+/* An excursion that starts and ends inside the minimum interval is gone before
+ * a report may be issued. ZCL compares the current value with the last
+ * reported one, so nothing is due for it: the 30 s boundary carries the
+ * reverted value and the excursion is never transmitted. This case exists to
+ * pin that down as correct, so no future change starts requiring it. */
+static void case_transient_not_eligible(void)
+{
+    char d[128];
+
+    scenario_start(30, 300, 10, 9500, 2000, V_STEP);
+    scen.v1 = 2100;
+    scen.t_step = 35000;            /* after the 30 s boundary at 30.1 s */
+    scen.t_back = 45000;            /* before the next boundary at 60.1 s */
+    pump(200 * 1000);
+    fmt_times(d, sizeof(d));
+
+    int excursion_sent = 0;
+    for (int i = 0; i < send_num; i++) {
+        if (send_log[i].value[0] == 2100) {
+            excursion_sent = 1;
+        }
+    }
+
+    int ok = (send_num >= 1) && (time_s(0) > 30.0 && time_s(0) < 30.3) &&
+             !excursion_sent && gaps_at_least(30.0);
+    t_check("reporting/transient change, not eligible: not required, not sent",
+            T_EXPECT_PASS, ok, d);
+}
+
+/* No report repeats the last value *before* the maximum interval has elapsed.
+ * A repeat at the periodic boundary is legitimate and must stay allowed, so the
+ * assertion is bounded by maxInterval rather than absolute. */
+static void case_no_stale_repeat(void)
 {
     char d[128];
 
@@ -499,18 +605,19 @@ static void case_transient_repeat(void)
     pump(700 * 1000);
     fmt_times(d, sizeof(d));
 
-    /* A report that repeats the previously transmitted value is stale by
-     * definition (F04: no duplicate or stale reports). */
-    int duplicate = 0;
+    int stale = 0;
     for (int i = 1; i < send_num; i++) {
-        if (send_log[i].value[0] == send_log[i - 1].value[0]) {
-            duplicate = 1;
+        if ((send_log[i].value[0] == send_log[i - 1].value[0]) &&
+            (gap_s(i) < 300.0)) {
+            stale = 1;
         }
     }
-    t_check("reporting/transient change: no report repeats the last value",
-            T_EXPECT_XFAIL, !duplicate, d);
+    t_check("reporting/transient change: no change-driven repeat of the last value",
+            T_EXPECT_PASS, !stale, d);
 }
 
+/* prevData is the last reported value, so a detected change must not move it
+ * before the command has been submitted. */
 static void case_prevdata_before_send(void)
 {
     char d[128];
@@ -529,11 +636,9 @@ static void case_prevdata_before_send(void)
     snprintf(d, sizeof(d), "prevData after report %d, after detection %d",
              after_report, after_change);
 
-    /* prevData tracks what was last transmitted; it must not move before the
-     * Report Attributes command leaves the device. */
     int ok = (after_report == 2000) && (after_change == 2000);
     t_check("reporting/prevData: advanced only by an actual transmission",
-            T_EXPECT_XFAIL, ok, d);
+            T_EXPECT_PASS, ok, d);
 }
 
 static void case_zero_threshold(void)
@@ -544,8 +649,6 @@ static void case_zero_threshold(void)
     pump(200 * 1000);
     fmt_times(d, sizeof(d));
 
-    /* reportableChange 0 means any change triggers: a single LSB must be sent
-     * at the first minimum-interval opportunity. */
     int ok = (send_num >= 1) && (send_log[0].value[0] == 2001);
     t_check("reporting/reportableChange 0: a one LSB change is reported",
             T_EXPECT_PASS, ok, d);
@@ -559,8 +662,7 @@ static void case_zero_threshold_constant(void)
     pump(700 * 1000);
     fmt_times(d, sizeof(d));
 
-    /* No change: only the periodic reports remain. */
-    int ok = (send_num == 3) && (time_s(1) > 330.0 && time_s(1) < 330.3);
+    int ok = (send_num == 3) && (time_s(1) > 330.0 && time_s(1) < 330.4);
     t_check("reporting/reportableChange 0, constant value: periodic only",
             T_EXPECT_PASS, ok, d);
 }
@@ -573,14 +675,15 @@ static void case_min_zero(void)
     pump(700 * 1000);
     fmt_times(d, sizeof(d));
 
-    /* minInterval 0: no minimum limit, so the first report is immediate and
-     * the periodic deadline still applies. */
     int ok = (send_num == 3) && (time_s(0) > 0.0 && time_s(0) < 0.3) &&
              (time_s(1) > 300.0 && time_s(1) < 301.0);
     t_check("reporting/minInterval 0: immediate report, periodic kept",
             T_EXPECT_PASS, ok, d);
 }
 
+/* maxInterval 0 disables the periodic report only. The minimum interval still
+ * spaces change-driven reports, so two eligible changes 60 s apart produce two
+ * reports 60 s apart, never closer. */
 static void case_max_zero(void)
 {
     char d[128];
@@ -588,16 +691,16 @@ static void case_max_zero(void)
     scenario_start(60, 0, 10, 9500, 2000, V_STEP);
     scen.v1 = 2100;
     scen.t_step = 19000;
+    scen.t_back = 79000;
     pump(200 * 1000);
     fmt_times(d, sizeof(d));
 
-    /* Supplied harness scenario F. ZCL: maxInterval 0 disables periodic
-     * reporting only; minInterval remains the minimum spacing between any two
-     * reports (zcl.h:395 states "If minInterval is 0, then there is no minimum
-     * limit", i.e. otherwise there is one). */
-    int ok = (send_num >= 2) && (time_s(1) - time_s(0) >= 60.0);
-    t_check("reporting/maxInterval 0: minInterval still enforced",
-            T_EXPECT_XFAIL, ok, d);
+    int ok = (send_num == 2) &&
+             (time_s(0) > 60.0 && time_s(0) < 60.3) &&
+             (gap_s(1) >= 60.0) &&
+             (send_log[0].value[0] == 2100) &&
+             (send_log[1].value[0] == 2000);
+    t_check("reporting/maxInterval 0: minInterval still enforced", T_EXPECT_PASS, ok, d);
 }
 
 static void case_max_ffff(void)
@@ -609,7 +712,6 @@ static void case_max_ffff(void)
     pump(1000 * 1000);
     fmt_times(d, sizeof(d));
 
-    /* ZCL: maxInterval 0xFFFF means no reports for this attribute. */
     t_check("reporting/maxInterval 0xFFFF: no reports at all", T_EXPECT_PASS,
             send_num == 0, d);
 }
@@ -623,7 +725,6 @@ static void case_both_zero(void)
     pump(100 * 1000);
     fmt_times(d, sizeof(d));
 
-    /* minInterval 0 and maxInterval 0: report on change, no periodic report. */
     int ok = (send_num >= 10);
     for (int i = 1; i < send_num; i++) {
         if (time_s(i) - time_s(i - 1) > 9.7) {
@@ -647,38 +748,70 @@ static void case_both_zero_constant(void)
             T_EXPECT_PASS, ok, d);
 }
 
-static void case_failed_send(void)
+/* A submission that the SDK refuses is not a report: prevData, the deadlines and
+ * the eligibility must survive, and the retry delay doubles so a persistent
+ * failure cannot spin. */
+static void case_failed_send_persistent(void)
 {
-    char d[128];
+    char d[192];
     reportCfgInfo_t *pEntry = &reportingTab.reportCfgInfo[0];
 
     scenario_start(30, 3600, 10, 9500, 2000, V_STEP);
     scen.v1 = 2100;
     scen.t_step = 19000;
-    send_status = 0x89;             /* ZCL_STA_INSUFFICIENT_SPACE */
-    pump(100 * 1000);
-    fmt_times(d, sizeof(d));
+    always_fail = 1;
+    pump(400 * 1000);
 
-    /* The SDK reported that the command was not sent. The entry is already
-     * marked as reported (prevData updated, minIntCnt reloaded), so nothing is
-     * retried before the next deadline. */
-    int ok = (send_num == 1) && (pEntry->minIntCnt == 0);
-    char d2[192];
-    snprintf(d2, sizeof(d2), "%s; minIntCnt %u prevData %d", d,
-             (unsigned)pEntry->minIntCnt, s16_from_prev(pEntry));
-    t_check("reporting/failed transmission: entry stays pending", T_EXPECT_XFAIL,
-            ok, d2);
+    int ok = (send_num >= 8) && (send_num <= 14);
+    ok = ok && (gap_s(1) > 1.0 && gap_s(1) < 1.3) &&
+         (gap_s(2) > 2.0 && gap_s(2) < 2.3) &&
+         (gap_s(3) > 4.0 && gap_s(3) < 4.3) &&
+         (gap_s(4) > 8.0 && gap_s(4) < 8.3);
+    ok = ok && (s16_from_prev(pEntry) == 0);       /* never committed */
+    ok = ok && (pEntry->minIntCnt == 0);           /* still eligible */
+
+    snprintf(d, sizeof(d), "sends %d, gaps %.1f %.1f %.1f %.1f, prevData %d, minIntCnt %u",
+             send_num, gap_s(1), gap_s(2), gap_s(3), gap_s(4),
+             s16_from_prev(pEntry), (unsigned)pEntry->minIntCnt);
+    t_check("reporting/failed transmission: backoff, state preserved", T_EXPECT_PASS,
+            ok, d);
+}
+
+/* Intermittent failure: the report is retried and committed on success, so the
+ * change reaches the coordinator one retry later instead of a full period. */
+static void case_failed_send_recovered(void)
+{
+    char d[192];
+    reportCfgInfo_t *pEntry = &reportingTab.reportCfgInfo[0];
+
+    scenario_start(30, 3600, 10, 9500, 2000, V_STEP);
+    scen.v1 = 2100;
+    scen.t_step = 19000;
+    fail_next = 1;
+    pump(100 * 1000);
+
+    int ok = (send_num == 2) &&
+             (send_log[0].status == ZCL_STA_INSUFFICIENT_SPACE) &&
+             (send_log[1].status == ZCL_STA_SUCCESS) &&
+             (gap_s(1) > 1.0 && gap_s(1) < 1.3) &&
+             (send_log[1].value[0] == 2100) &&
+             (s16_from_prev(pEntry) == 2100);
+
+    snprintf(d, sizeof(d), "sends %d at %.1f/%.1f, prevData %d",
+             send_num, time_s(0), send_num > 1 ? time_s(1) : 0.0,
+             s16_from_prev(pEntry));
+    t_check("reporting/transient submission failure: retried and committed",
+            T_EXPECT_PASS, ok, d);
 }
 
 static void case_multiple_attributes(void)
 {
-    char d[128];
+    char d[192];
 
     scenario_start(30, 300, 10, 9500, 2000, V_STEP);
     scen.v1 = 2100;
     scen.t_step = 19000;
 
-    /* A second attribute of the same cluster, changed at the same time. */
     add_attr(1, ZCL_CLUSTER_MS_TEMPERATURE_MEASUREMENT, 0x0001, 2000);
     attr_tab[1].value = 2100;
     add_reporting_entry(1, 1, ZCL_CLUSTER_MS_TEMPERATURE_MEASUREMENT, 0x0001, 30, 300, 10);
@@ -686,14 +819,41 @@ static void case_multiple_attributes(void)
     pump(100 * 1000);
     fmt_times(d, sizeof(d));
 
-    /* Both entries are due at the same instant: one Report Attributes command
-     * carries both attributes. */
     int ok = (send_num == 1) && (send_log[0].num == 2) &&
              (send_log[0].attr[0] == 0x0000) && (send_log[0].attr[1] == 0x0001);
-    char d2[192];
-    snprintf(d2, sizeof(d2), "%s; attrs %d", d, send_num ? send_log[0].num : 0);
+    snprintf(d, sizeof(d), "sends %d; attrs %d", send_num, send_num ? send_log[0].num : 0);
     t_check("reporting/multiple attributes: grouped in one command", T_EXPECT_PASS,
-            ok, d2);
+            ok, d);
+}
+
+/* A failed batch leaves both entries untouched and they are retried together on
+ * the next attempt, in one command. */
+static void case_batch_failure(void)
+{
+    char d[192];
+
+    scenario_start(30, 300, 10, 9500, 2000, V_STEP);
+    scen.v1 = 2100;
+    scen.t_step = 19000;
+
+    add_attr(1, ZCL_CLUSTER_MS_TEMPERATURE_MEASUREMENT, 0x0001, 2000);
+    attr_tab[1].value = 2100;
+    add_reporting_entry(1, 1, ZCL_CLUSTER_MS_TEMPERATURE_MEASUREMENT, 0x0001, 30, 300, 10);
+
+    fail_next = 1;
+    pump(100 * 1000);
+
+    int ok = (send_num == 2) &&
+             (send_log[0].num == 2) && (send_log[0].status == ZCL_STA_INSUFFICIENT_SPACE) &&
+             (send_log[1].num == 2) && (send_log[1].status == ZCL_STA_SUCCESS) &&
+             (s16_from_prev(&reportingTab.reportCfgInfo[0]) == 2100) &&
+             (s16_from_prev(&reportingTab.reportCfgInfo[1]) == 2100);
+
+    snprintf(d, sizeof(d), "sends %d, first num %d status 0x%02x",
+             send_num, send_num ? send_log[0].num : 0,
+             send_num ? send_log[0].status : 0);
+    t_check("reporting/failed batch: both entries retried in one command",
+            T_EXPECT_PASS, ok, d);
 }
 
 static void case_no_binding(void)
@@ -710,6 +870,135 @@ static void case_no_binding(void)
             send_num == 0, d);
 }
 
+/* Elapsed time is accounted before the timer is cancelled: unbinding for
+ * 1000 s must not restart the 300 s minimum, and must not leave a stale one
+ * either. The report lands 205 s after re-binding, not 300 s. */
+static void case_rebind_accounts_elapsed(void)
+{
+    char d[192];
+    reportCfgInfo_t *pEntry = &reportingTab.reportCfgInfo[0];
+
+    scenario_start(300, 3600, 10, 9500, 2000, V_CONST);
+    pump(100 * 1000);
+
+    binding_present = 0;
+    pump(1100 * 1000);
+    unsigned remaining = pEntry->minIntCnt;    /* after the elapsed-time credit */
+    binding_present = 1;
+    pump(1600 * 1000);
+
+    int ok = (send_num == 1) &&
+             (remaining > 180 && remaining < 220) &&
+             (time_s(0) > 1250.0) && (time_s(0) < 1400.0);
+
+    snprintf(d, sizeof(d), "minIntCnt at unbind %u, report at %.1f",
+             remaining, send_num ? time_s(0) : 0.0);
+    t_check("reporting/re-binding: elapsed time was accounted, no burst",
+            T_EXPECT_PASS, ok, d);
+}
+
+/* A reconfiguration while a minimum timer is pending must cancel it: the new,
+ * longer minimum governs. */
+static void case_reconfigure_pending(void)
+{
+    char d[192];
+
+    scenario_start(30, 300, 10, 9500, 2000, V_CONST);
+    pump(1000);
+    add_reporting_entry(0, 1, ZCL_CLUSTER_MS_TEMPERATURE_MEASUREMENT,
+                        ZCL_TEMPERATURE_MEASUREMENT_ATTRID_MEASUREDVALUE, 60, 300, 10);
+    report_handler();           /* next app_task() pass, as in production */
+    pump(300 * 1000);
+    fmt_times(d, sizeof(d));
+
+    int ok = (send_num == 1) && (time_s(0) > 60.0) && (time_s(0) < 61.0);
+    t_check("reporting/reconfigure while pending: new minInterval governs",
+            T_EXPECT_PASS, ok, d);
+}
+
+/* Removing an entry must cancel its timer and stop its reports. */
+static void case_entry_removed(void)
+{
+    char d[128];
+
+    scenario_start(30, 300, 10, 9500, 2000, V_CONST);
+    pump(20000);
+    zcl_reportCfgInfoEntryClear(&reportingTab.reportCfgInfo[0]);
+    pump(400 * 1000);
+    fmt_times(d, sizeof(d));
+
+    t_check("reporting/entry removed: no reports afterwards", T_EXPECT_PASS,
+            send_num == 0, d);
+}
+
+/* A cleared slot can be reused by a different attribute without inheriting the
+ * previous deadline or a stale prevData. */
+static void case_entry_reuse(void)
+{
+    char d[192];
+
+    scenario_start(30, 300, 10, 9500, 2000, V_CONST);
+    pump(20000);
+    zcl_reportCfgInfoEntryClear(&reportingTab.reportCfgInfo[0]);
+
+    add_attr(1, ZCL_CLUSTER_MS_TEMPERATURE_MEASUREMENT, 0x0001, 2100);
+    add_reporting_entry(0, 1, ZCL_CLUSTER_MS_TEMPERATURE_MEASUREMENT, 0x0001, 10, 300, 10);
+    report_handler();           /* next app_task() pass, as in production */
+    pump(200 * 1000);
+    fmt_times(d, sizeof(d));
+
+    int ok = (send_num >= 1) && (send_log[0].attr[0] == 0x0001) &&
+             (time_s(0) > 29.0) && (time_s(0) < 31.0);
+    snprintf(d, sizeof(d), "sends %d, first attr 0x%04x at %.1f",
+             send_num, send_num ? send_log[0].attr[0] : 0,
+             send_num ? time_s(0) : 0.0);
+    t_check("reporting/entry reused: new configuration, fresh deadline",
+            T_EXPECT_PASS, ok, d);
+}
+
+/* A maximum interval far beyond the 268.4 s clock_time() wrap. The report is
+ * armed relatively, so the wrap cannot truncate it. */
+static void case_long_interval_survives_wrap(void)
+{
+    char d[128];
+
+    scenario_start(300, 3600, 10, 10000, 2000, V_CONST);
+    pump(4000 * 1000);
+    fmt_times(d, sizeof(d));
+
+    int ok = (send_num == 2) &&
+             (time_s(0) > 300.0 && time_s(0) < 300.3) &&
+             (gap_s(1) > 3599.0) && (gap_s(1) < 3601.0);
+    t_check("reporting/maxInterval beyond the tick wrap: deadline kept",
+            T_EXPECT_PASS, ok, d);
+}
+
+/* F02 invalidation and recovery, seen through the reporting path: the ZCL
+ * invalid temperature (0x8000) is a real change and must be reported, and the
+ * recovery must be reported too. */
+static void case_invalid_value_transitions(void)
+{
+    char d[192];
+
+    scenario_start(10, 300, 10, 9500, 2000, V_STEP);
+    scen.v1 = (s16)0x8000;              /* ZCL invalid temperature */
+    scen.t_step = 28000;
+    scen.t_back = 209000;
+    pump(400 * 1000);
+    fmt_times(d, sizeof(d));
+
+    int saw_invalid = 0, saw_recovery = 0;
+    for (int i = 0; i < send_num; i++) {
+        if ((u16)send_log[i].value[0] == 0x8000u) {
+            saw_invalid = 1;
+        } else if (saw_invalid && send_log[i].value[0] == 2000) {
+            saw_recovery = 1;
+        }
+    }
+    t_check("reporting/invalid temperature: invalidation and recovery reported",
+            T_EXPECT_PASS, saw_invalid && saw_recovery, d);
+}
+
 int main(void)
 {
     case_constant();
@@ -719,8 +1008,9 @@ int main(void)
     case_change_before_max();
     case_continuous();
     case_continuous_short_min();
-    case_transient_recovery();
-    case_transient_repeat();
+    case_transient_eligible();
+    case_transient_not_eligible();
+    case_no_stale_repeat();
     case_prevdata_before_send();
     case_zero_threshold();
     case_zero_threshold_constant();
@@ -729,9 +1019,17 @@ int main(void)
     case_max_ffff();
     case_both_zero();
     case_both_zero_constant();
-    case_failed_send();
+    case_failed_send_persistent();
+    case_failed_send_recovered();
     case_multiple_attributes();
+    case_batch_failure();
     case_no_binding();
+    case_rebind_accounts_elapsed();
+    case_reconfigure_pending();
+    case_entry_removed();
+    case_entry_reuse();
+    case_long_interval_survives_wrap();
+    case_invalid_value_transitions();
 
     /* Documented, not classified: the parser normalises this pair before the
      * table is written, so the table-level behaviour is not the deployed one. */

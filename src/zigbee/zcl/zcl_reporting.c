@@ -31,13 +31,21 @@
 
 #define REPORT_DEBUG_ENABLE     0
 
+/* Retry backoff after a failed submission, in seconds. The first retry is one
+ * second after the failure, then the delay doubles up to the cap. A failed
+ * entry is never retried inside the same dispatch, so the number of Report
+ * Attributes commands per invocation stays bounded. */
+#define REPORT_RETRY_MIN_SEC    1
+#define REPORT_RETRY_MAX_SEC    60
+
 /**********************************************************************
  * TYPEDEFS
  */
 typedef struct {
-    reportCfgInfo_t *pEntry;
-    u16 seconds;
-    u8 minOrMax; //0 - min; 1 - max
+    reportCfgInfo_t *pEntry;   //table entry this slot is counting for
+    u16 seconds;               //duration the timer is armed for, in seconds
+    u8 retrySec;               //seconds left before the next retry, 0 when none
+    u8 retryLevel;             //delay used for the last retry, 0 when no failure
     ev_timer_event_t timer;
 } zcl_reportTimerEvt_t;
 
@@ -57,6 +65,288 @@ static ev_timer_event_t reportingTimer;
  */
 static void reportAttrTimerStart(void);
 static void reportAttrTimerStop(zcl_reportTimerEvt_t *pTimerEvt);
+static void reportAttrTimerArm(zcl_reportTimerEvt_t *pTimerEvt, reportCfgInfo_t *pEntry, u16 seconds);
+static s32 reportAttrTimerCb(void *arg);
+
+_CODE_ZCL_ bool reportableChangeValueChk(u8 dataType, u8 *curValue, u8 *prevValue, u8 *reportableChange);
+
+/*********************************************************************
+ * @fn      reportTimerSlotOf
+ *
+ * @brief   Runtime timer slot that belongs to a reporting table entry.
+ *
+ * @param   pEntry
+ *
+ * @return  timer slot, NULL when the entry is not in the table
+ */
+_CODE_ZCL_ static zcl_reportTimerEvt_t *reportTimerSlotOf(reportCfgInfo_t *pEntry)
+{
+    for (u8 i = 0; i < ZCL_REPORTING_TABLE_NUM; i++) {
+        if (pEntry == &reportingTab.reportCfgInfo[i]) {
+            return &reportTimer[i];
+        }
+    }
+
+    return NULL;
+}
+
+/*********************************************************************
+ * @fn      reportTimerElapsedSec
+ *
+ * @brief   Whole seconds already spent on an armed timer.
+ *
+ *          The timer layer keeps timer.timeout counting down from
+ *          timer.period and feeds the sleep duration back through
+ *          ev_timer_update(), so this difference is the only elapsed
+ *          time that stays correct across deep sleep. Measuring it
+ *          against clock_time() would not: that counter resumes where
+ *          it stopped after a sleep.
+ *
+ * @param   pTimerEvt
+ *
+ * @return  elapsed seconds, 0 when not armed
+ */
+_CODE_ZCL_ static u16 reportTimerElapsedSec(zcl_reportTimerEvt_t *pTimerEvt)
+{
+    u32 period = pTimerEvt->timer.period;
+    u32 remain = pTimerEvt->timer.timeout;
+
+    if (!period || (remain > period)) {
+        return 0;
+    }
+
+    return (u16)((period - remain) / 1000u);
+}
+
+/*********************************************************************
+ * @fn      reportCountdownApply
+ *
+ * @brief   Remove elapsed time from both countdowns.
+ *
+ * @param   pEntry
+ *          elapsedSec
+ *
+ * @return  None
+ */
+_CODE_ZCL_ static void reportCountdownApply(reportCfgInfo_t *pEntry, u16 elapsedSec)
+{
+    if (!elapsedSec) {
+        return;
+    }
+
+    if (pEntry->minInterval && pEntry->minIntCnt) {
+        pEntry->minIntCnt = (pEntry->minIntCnt > elapsedSec) ? (pEntry->minIntCnt - elapsedSec) : 0;
+    }
+
+    if (pEntry->maxInterval && (pEntry->maxInterval != 0xFFFF) && pEntry->maxIntCnt) {
+        pEntry->maxIntCnt = (pEntry->maxIntCnt > elapsedSec) ? (pEntry->maxIntCnt - elapsedSec) : 0;
+    }
+}
+
+/*********************************************************************
+ * @fn      reportTimerAccount
+ *
+ * @brief   Apply the time already spent on an armed timer to the
+ *          countdowns. Must be called immediately before the timer is
+ *          cancelled or re-armed, because both reset the baseline the
+ *          elapsed time is derived from.
+ *
+ * @param   pTimerEvt
+ *
+ * @return  None
+ */
+_CODE_ZCL_ static void reportTimerAccount(zcl_reportTimerEvt_t *pTimerEvt)
+{
+    if (!pTimerEvt->pEntry) {
+        return;
+    }
+
+    u16 elapsedSec = reportTimerElapsedSec(pTimerEvt);
+
+    reportCountdownApply(pTimerEvt->pEntry, elapsedSec);
+
+    if (pTimerEvt->retrySec) {
+        pTimerEvt->retrySec = (pTimerEvt->retrySec > elapsedSec) ? (u8)(pTimerEvt->retrySec - elapsedSec) : 0;
+    }
+}
+
+/*********************************************************************
+ * @fn      reportEntryCountdownsReload
+ *
+ * @brief   Restart both countdowns from the configured intervals. A zero
+ *          minimum means "always eligible" and a zero maximum means "no
+ *          periodic report", so the two are encoded differently.
+ *
+ * @param   pEntry
+ *
+ * @return  None
+ */
+_CODE_ZCL_ static void reportEntryCountdownsReload(reportCfgInfo_t *pEntry)
+{
+    pEntry->minIntCnt = (pEntry->minInterval == 0) ? 0 : pEntry->minInterval;
+    pEntry->maxIntCnt = (pEntry->maxInterval == 0) ? 0xFFFF : pEntry->maxInterval;
+}
+
+/*********************************************************************
+ * @fn      reportEntryServiceable
+ *
+ * @brief   Whether the entry can report at all: configured, not disabled
+ *          and bound.
+ *
+ * @param   pEntry
+ *
+ * @return  TRUE or FALSE
+ */
+_CODE_ZCL_ static bool reportEntryServiceable(reportCfgInfo_t *pEntry)
+{
+    return pEntry->used && (pEntry->maxInterval != 0xFFFF) &&
+           zb_bindingTblSearched(pEntry->clusterID, pEntry->endPoint);
+}
+
+/*********************************************************************
+ * @fn      reportEntryMinElapsed
+ *
+ * @brief   Whether the minimum reporting interval has been satisfied.
+ *
+ * @param   pEntry
+ *
+ * @return  TRUE or FALSE
+ */
+_CODE_ZCL_ static bool reportEntryMinElapsed(reportCfgInfo_t *pEntry)
+{
+    return (pEntry->minInterval == 0) || (pEntry->minIntCnt == 0);
+}
+
+/*********************************************************************
+ * @fn      reportEntryChanged
+ *
+ * @brief   Reportable-change test of the current value against the last
+ *          reported value.
+ *
+ * @param   pEntry
+ *          pAttrEntry
+ *
+ * @return  TRUE or FALSE
+ */
+_CODE_ZCL_ static bool reportEntryChanged(reportCfgInfo_t *pEntry, zclAttrInfo_t *pAttrEntry)
+{
+    u8 dataLen = zcl_getAttrSize(pAttrEntry->type, pAttrEntry->data);
+    dataLen = (dataLen > REPORTABLE_CHANGE_MAX_ANALOG_SIZE) ? (REPORTABLE_CHANGE_MAX_ANALOG_SIZE) : (dataLen);
+
+    if (!zcl_analogDataType(pAttrEntry->type)) {
+        return memcmp(pEntry->prevData, pAttrEntry->data, dataLen) ? TRUE : FALSE;
+    }
+
+    return reportableChangeValueChk(pAttrEntry->type, pAttrEntry->data,
+                                    pEntry->prevData, pEntry->reportableChange);
+}
+
+/*********************************************************************
+ * @fn      reportEntryDue
+ *
+ * @brief   Whether a report should be submitted now. Evaluated at
+ *          submission time, so a change that has gone away is not sent
+ *          and a change that is still present is not lost.
+ *
+ * @param   pEntry
+ *          pTimerEvt
+ *          pAttrEntry
+ *
+ * @return  TRUE or FALSE
+ */
+_CODE_ZCL_ static bool reportEntryDue(reportCfgInfo_t *pEntry, zcl_reportTimerEvt_t *pTimerEvt, zclAttrInfo_t *pAttrEntry)
+{
+    if (pTimerEvt->retrySec) {
+        return FALSE;                               /* waiting for its retry */
+    }
+
+    if (pEntry->maxInterval && (pEntry->maxInterval != 0xFFFF) && !pEntry->maxIntCnt) {
+        return TRUE;                                /* periodic deadline reached */
+    }
+
+    if (!reportEntryMinElapsed(pEntry)) {
+        return FALSE;
+    }
+
+    return reportEntryChanged(pEntry, pAttrEntry);
+}
+
+/*********************************************************************
+ * @fn      reportEntryDueAttr
+ *
+ * @brief   Attribute of a table slot when that slot is due.
+ *
+ * @param   slot
+ *
+ * @return  attribute, NULL when the slot is not due
+ */
+_CODE_ZCL_ static zclAttrInfo_t *reportEntryDueAttr(u8 slot)
+{
+    reportCfgInfo_t *pEntry = &reportingTab.reportCfgInfo[slot];
+
+    if (!reportEntryServiceable(pEntry)) {
+        return NULL;
+    }
+
+    zclAttrInfo_t *pAttrEntry = zcl_findAttribute(pEntry->endPoint, pEntry->clusterID, pEntry->attrID);
+    if (!pAttrEntry) {
+        return NULL;
+    }
+
+    return reportEntryDue(pEntry, &reportTimer[slot], pAttrEntry) ? pAttrEntry : NULL;
+}
+
+/*********************************************************************
+ * @fn      reportEntryNextEventSec
+ *
+ * @brief   Seconds until the next event this slot is waiting for: a
+ *          pending retry, the minimum interval expiring, or the maximum
+ *          reporting deadline. 0xFFFF when there is nothing to wait for.
+ *
+ * @param   pEntry
+ *          pTimerEvt
+ *
+ * @return  seconds, or 0xFFFF
+ */
+_CODE_ZCL_ static u16 reportEntryNextEventSec(reportCfgInfo_t *pEntry, zcl_reportTimerEvt_t *pTimerEvt)
+{
+    u16 next = 0xFFFF;
+
+    if (pTimerEvt->retrySec && (pTimerEvt->retrySec < next)) {
+        next = pTimerEvt->retrySec;
+    }
+
+    if (pEntry->minInterval && pEntry->minIntCnt && (pEntry->minIntCnt < next)) {
+        next = pEntry->minIntCnt;
+    }
+
+    if (pEntry->maxInterval && (pEntry->maxInterval != 0xFFFF) &&
+        pEntry->maxIntCnt && (pEntry->maxIntCnt < next)) {
+        next = pEntry->maxIntCnt;
+    }
+
+    return next;
+}
+
+/*********************************************************************
+ * @fn      reportAttrTimerArm
+ *
+ * @brief   Arm one slot timer for the next event.
+ *
+ * @param   pTimerEvt
+ *          pEntry
+ *          seconds
+ *
+ * @return  None
+ */
+_CODE_ZCL_ static void reportAttrTimerArm(zcl_reportTimerEvt_t *pTimerEvt, reportCfgInfo_t *pEntry, u16 seconds)
+{
+    pTimerEvt->pEntry = pEntry;
+    pTimerEvt->seconds = seconds;
+    pTimerEvt->timer.cb = reportAttrTimerCb;
+    pTimerEvt->timer.data = (void *)pTimerEvt;
+    ev_on_timer(&pTimerEvt->timer, (u32)seconds * 1000);
+}
 
 /*********************************************************************
  * @fn      zcl_reportCfgInfoEntryClear
@@ -70,6 +360,14 @@ static void reportAttrTimerStop(zcl_reportTimerEvt_t *pTimerEvt);
 _CODE_ZCL_ void zcl_reportCfgInfoEntryClear(reportCfgInfo_t *pEntry)
 {
     if (pEntry) {
+        zcl_reportTimerEvt_t *pTimerEvt = reportTimerSlotOf(pEntry);
+
+        if (pTimerEvt) {
+            reportAttrTimerStop(pTimerEvt);
+            pTimerEvt->retrySec = 0;
+            pTimerEvt->retryLevel = 0;
+        }
+
         memset((u8 *)pEntry, 0, sizeof(reportCfgInfo_t));
     }
 }
@@ -181,16 +479,15 @@ _CODE_ZCL_ void zcl_reportCfgInfoEntryRst(reportCfgInfo_t *pEntry)
     if (pEntry->used) {
         pEntry->minInterval = pEntry->minIntDft;
         pEntry->maxInterval = pEntry->maxIntDft;
-        pEntry->minIntCnt = pEntry->minIntDft;
-        pEntry->maxIntCnt = pEntry->maxIntDft;
+        reportEntryCountdownsReload(pEntry);
         memset(pEntry->reportableChange, 0, REPORTABLE_CHANGE_MAX_ANALOG_SIZE);
 
-        for (u8 i = 0; i < ZCL_REPORTING_TABLE_NUM; i++) {
-            zcl_reportTimerEvt_t *pTimerEvt = &reportTimer[i];
-            if (pTimerEvt->pEntry == pEntry) {
-                reportAttrTimerStop(pTimerEvt);
-                break;
-            }
+        zcl_reportTimerEvt_t *pTimerEvt = reportTimerSlotOf(pEntry);
+        if (pTimerEvt) {
+            reportTimerAccount(pTimerEvt);
+            reportAttrTimerStop(pTimerEvt);
+            pTimerEvt->retrySec = 0;
+            pTimerEvt->retryLevel = 0;
         }
 
         reportAttrTimerStart();
@@ -235,8 +532,7 @@ _CODE_ZCL_ void zcl_reportCfgInfoEntryUpdate(reportCfgInfo_t *pEntry, u8 endPoin
         //u8 len = zcl_getAttrSize(pAttrEntry->type, pAttrEntry->data);
         //memcpy(pEntry->prevData, pAttrEntry->data, len);
 
-        pEntry->minIntCnt = pCfgReportRec->minReportInt;
-        pEntry->maxIntCnt = pCfgReportRec->maxReportInt;
+        reportEntryCountdownsReload(pEntry);
         pEntry->used = 1;
 
         reportingTab.reportNum++;
@@ -244,11 +540,21 @@ _CODE_ZCL_ void zcl_reportCfgInfoEntryUpdate(reportCfgInfo_t *pEntry, u8 endPoin
         //update
         pEntry->minInterval = pCfgReportRec->minReportInt;
         pEntry->maxInterval = pCfgReportRec->maxReportInt;
-        pEntry->minIntCnt = pCfgReportRec->minReportInt;
-        pEntry->maxIntCnt = pCfgReportRec->maxReportInt;
+        reportEntryCountdownsReload(pEntry);
         if (zcl_analogDataType(pEntry->dataType)) {
             memcpy(pEntry->reportableChange, pCfgReportRec->reportableChange, zcl_getDataTypeLen(pEntry->dataType));
         }
+    }
+
+    /* The slot's timer holds the previous intervals and phase. Account the time
+     * already spent, then drop it; the next report_handler() pass arms it again
+     * from the new configuration. */
+    zcl_reportTimerEvt_t *pTimerEvt = reportTimerSlotOf(pEntry);
+    if (pTimerEvt) {
+        reportTimerAccount(pTimerEvt);
+        reportAttrTimerStop(pTimerEvt);
+        pTimerEvt->retrySec = 0;
+        pTimerEvt->retryLevel = 0;
     }
 }
 
@@ -418,86 +724,120 @@ _CODE_ZCL_ static void reportAttrs(void)
 
     struct report_t report;
 
-    bool again = 0;
-    u16 profileID = 0xFFFF;
-    u16 clusterID = 0xFFFF;
-    u8 endpoint = 0;
-    reportCfgInfo_t *pEntry = NULL;
-    zclAttrInfo_t *pAttrEntry = NULL;
+    /* Each slot is considered at most once per dispatch, so a failed
+     * submission cannot keep the loop running and the number of Report
+     * Attributes commands stays bounded by the table size. */
+    bool attempted[ZCL_REPORTING_TABLE_NUM];
 
-    do {
-        pEntry = NULL;
-        pAttrEntry = NULL;
+    memset((u8 *)attempted, 0, sizeof(attempted));
 
-        clusterID = 0xFFFF;
-        endpoint = 0;
-        again = 0;
-        memset((u8 *)&report, 0, sizeof(report));
+    for (u8 pass = 0; pass < ZCL_REPORTING_TABLE_NUM; pass++) {
+        u8 slot[2];
+        zclAttrInfo_t *pAttr[2];
+        u8 numAttr = 0;
+        u8 first = ZCL_REPORTING_TABLE_NUM;
 
         for (u8 i = 0; i < ZCL_REPORTING_TABLE_NUM; i++) {
-            pEntry = &reportingTab.reportCfgInfo[i];
-
-            if (pEntry->used && (pEntry->maxInterval != 0xFFFF) &&
-                zb_bindingTblSearched(pEntry->clusterID, pEntry->endPoint)) {
-                pAttrEntry = zcl_findAttribute(pEntry->endPoint, pEntry->clusterID, pEntry->attrID);
-                if (pAttrEntry) {
-                    bool valid = 0;
-
-                    u8 dataLen = zcl_getAttrSize(pAttrEntry->type, pAttrEntry->data);
-                    dataLen = (dataLen > REPORTABLE_CHANGE_MAX_ANALOG_SIZE) ? (REPORTABLE_CHANGE_MAX_ANALOG_SIZE) : (dataLen);
-
-                    APP_DEBUG(REPORT_DEBUG_ENABLE, "RP: cID = %x, aID = %x, min = %d, max = %d\r\n",
-                          pEntry->clusterID, pEntry->attrID, pEntry->minIntCnt, pEntry->maxIntCnt);
-
-                    if (!pEntry->maxIntCnt && pEntry->maxInterval) {
-                        valid = 1;
-                    } else if (!pEntry->minIntCnt) {
-                        valid = 1;
-                    }
-
-                    if (valid) {
-                        if (clusterID == 0xFFFF) {
-                            clusterID = pEntry->clusterID;
-                            profileID = pEntry->profileID;
-                            endpoint = pEntry->endPoint;
-                        } else if ((clusterID != pEntry->clusterID) ||
-                                   (profileID != pEntry->profileID) ||
-                                   (endpoint != pEntry->endPoint)) {
-                            again = 1;
-                            continue;
-                        }
-
-                        report.attr[report.numAttr].attrID = pAttrEntry->id;
-                        report.attr[report.numAttr].dataType = pAttrEntry->type;
-                        report.attr[report.numAttr].attrData = pAttrEntry->data;
-                        report.numAttr++;
-
-                        //update for the next comparison
-                        memcpy(pEntry->prevData, pAttrEntry->data, dataLen);
-                        pEntry->minIntCnt = pEntry->minInterval ? pEntry->minInterval : 0xFFFF;
-                        pEntry->maxIntCnt = pEntry->maxInterval ? pEntry->maxInterval : 0xFFFF;
-
-                        if (report.numAttr >= 2) {
-                            again = 1;
-                            break;
-                        }
-                    }
-                }
+            if (!attempted[i] && reportEntryDueAttr(i)) {
+                first = i;
+                break;
             }
         }
 
-        if (clusterID != 0xFFFF) {
-            epInfo_t dstEpInfo;
-            TL_SETSTRUCTCONTENT(dstEpInfo, 0);
-
-            dstEpInfo.dstAddrMode = APS_DSTADDR_EP_NOTPRESETNT;
-            dstEpInfo.profileId = profileID;
-
-            zcl_sendReportAttrsCmd(endpoint, &dstEpInfo, TRUE, ZCL_FRAME_SERVER_CLIENT_DIR, clusterID, (zclReportCmd_t *)&report);
-            APP_DEBUG(DEBUG_REPORTING_EN, "ep: 0x%04x, cl: 0x%04x, attr: 0x%04x, time: 0x%08x\r\n",
-                    endpoint, clusterID, report.attr[0].attrID, clock_time());
+        if (first == ZCL_REPORTING_TABLE_NUM) {
+            break;                                  /* nothing left to report */
         }
-    } while (again);
+
+        reportCfgInfo_t *pFirst = &reportingTab.reportCfgInfo[first];
+
+        memset((u8 *)&report, 0, sizeof(report));
+
+        /* Up to two attributes of the same endpoint, profile and cluster share
+         * one command. */
+        for (u8 i = first; i < ZCL_REPORTING_TABLE_NUM && (numAttr < 2); i++) {
+            reportCfgInfo_t *pEntry = &reportingTab.reportCfgInfo[i];
+
+            if (attempted[i]) {
+                continue;
+            }
+
+            if ((pEntry->clusterID != pFirst->clusterID) ||
+                (pEntry->profileID != pFirst->profileID) ||
+                (pEntry->endPoint != pFirst->endPoint)) {
+                continue;
+            }
+
+            zclAttrInfo_t *pAttrEntry = reportEntryDueAttr(i);
+            if (!pAttrEntry) {
+                continue;
+            }
+
+            report.attr[numAttr].attrID = pAttrEntry->id;
+            report.attr[numAttr].dataType = pAttrEntry->type;
+            report.attr[numAttr].attrData = pAttrEntry->data;
+            slot[numAttr] = i;
+            pAttr[numAttr] = pAttrEntry;
+            numAttr++;
+            attempted[i] = 1;
+        }
+
+        if (!numAttr) {
+            /* Unreachable: `first` was selected through reportEntryDueAttr().
+             * Marking it keeps the loop finite if that ever changes. */
+            attempted[first] = 1;
+            continue;
+        }
+
+        report.numAttr = numAttr;
+
+        epInfo_t dstEpInfo;
+        TL_SETSTRUCTCONTENT(dstEpInfo, 0);
+
+        dstEpInfo.dstAddrMode = APS_DSTADDR_EP_NOTPRESETNT;
+        dstEpInfo.profileId = pFirst->profileID;
+
+        status_t status = zcl_sendReportAttrsCmd(pFirst->endPoint, &dstEpInfo, TRUE,
+                                                 ZCL_FRAME_SERVER_CLIENT_DIR, pFirst->clusterID,
+                                                 (zclReportCmd_t *)&report);
+
+        APP_DEBUG(DEBUG_REPORTING_EN, "ep: 0x%04x, cl: 0x%04x, attr: 0x%04x, num: %d, status: 0x%02x\r\n",
+                pFirst->endPoint, pFirst->clusterID, report.attr[0].attrID, numAttr, status);
+
+        for (u8 i = 0; i < numAttr; i++) {
+            reportCfgInfo_t *pEntry = &reportingTab.reportCfgInfo[slot[i]];
+            zclAttrInfo_t *pAttrEntry = pAttr[i];
+            zcl_reportTimerEvt_t *pTimerEvt = &reportTimer[slot[i]];
+
+            if (status == ZCL_STA_SUCCESS) {
+                /* Submitted. This value is now the last reported one and a new
+                 * reporting cycle starts, so the elapsed time of the previous
+                 * wait is superseded by the reload. */
+                u8 dataLen = zcl_getAttrSize(pAttrEntry->type, pAttrEntry->data);
+                dataLen = (dataLen > REPORTABLE_CHANGE_MAX_ANALOG_SIZE) ? (REPORTABLE_CHANGE_MAX_ANALOG_SIZE) : (dataLen);
+
+                memcpy(pEntry->prevData, pAttrEntry->data, dataLen);
+                reportEntryCountdownsReload(pEntry);
+                reportAttrTimerStop(pTimerEvt);
+                pTimerEvt->retrySec = 0;
+                pTimerEvt->retryLevel = 0;
+            } else {
+                /* Not submitted. Keep prevData, the deadlines and the
+                 * eligibility. The retry delay doubles on each consecutive
+                 * failure, which turns a persistent failure into one command
+                 * per minute instead of one per wake. */
+                reportTimerAccount(pTimerEvt);
+                reportAttrTimerStop(pTimerEvt);
+
+                pTimerEvt->retryLevel = pTimerEvt->retryLevel
+                                      ? ((pTimerEvt->retryLevel >= (REPORT_RETRY_MAX_SEC / 2))
+                                          ? REPORT_RETRY_MAX_SEC : (u8)(pTimerEvt->retryLevel * 2))
+                                      : REPORT_RETRY_MIN_SEC;
+                pTimerEvt->retrySec = pTimerEvt->retryLevel;
+
+                reportAttrTimerArm(pTimerEvt, pEntry, pTimerEvt->retrySec);
+            }
+        }
+    }
 }
 
 _CODE_ZCL_ static s32 reportingTimerCb(void *arg)
@@ -534,32 +874,26 @@ _CODE_ZCL_ static s32 reportAttrTimerCb(void *arg)
     if (pReportTimer->pEntry) {
         reportCfgInfo_t *pEntry = pReportTimer->pEntry;
 
-        if (pEntry->used && (pEntry->maxInterval != 0xFFFF) &&
-            zb_bindingTblSearched(pEntry->clusterID, pEntry->endPoint)) {
-            if (pEntry->minIntCnt) {
-                if (pEntry->minIntCnt >= pReportTimer->seconds) {
-                    pEntry->minIntCnt -= pReportTimer->seconds;
-                } else {
-                    pEntry->minIntCnt = 0;
-                }
-            }
-            if (pEntry->maxIntCnt) {
-                if (pEntry->maxIntCnt >= pReportTimer->seconds) {
-                    pEntry->maxIntCnt -= pReportTimer->seconds;
-                } else {
-                    pEntry->maxIntCnt = 0;
-                }
+        /* The timer has run out, so this is the whole armed duration. Both
+         * countdowns advance together, and a pending retry wait ends here. */
+        reportTimerAccount(pReportTimer);
+
+        pReportTimer->seconds = 0;
+        pReportTimer->pEntry = NULL;
+
+        APP_DEBUG(REPORT_DEBUG_ENABLE, "cID = %x, aID = %x, min = %d, max = %d\r\n",
+              pEntry->clusterID, pEntry->attrID, pEntry->minIntCnt, pEntry->maxIntCnt);
+
+        /* Re-arming here would be undone: the timer layer removes the timer
+         * when this callback returns -1. report_handler() arms it again on the
+         * next pass, from the countdowns this callback has just advanced. */
+        if (reportEntryServiceable(pEntry)) {
+            zclAttrInfo_t *pAttrEntry = zcl_findAttribute(pEntry->endPoint, pEntry->clusterID, pEntry->attrID);
+
+            if (pAttrEntry && reportEntryDue(pEntry, pReportTimer, pAttrEntry)) {
+                reportingTimerStart();
             }
         }
-
-        APP_DEBUG(REPORT_DEBUG_ENABLE, "cID = %x, attrID = %x, min = %d, max = %d, sec = %d\r\n",
-              pEntry->clusterID, pEntry->attrID, pEntry->minIntCnt, pEntry->maxIntCnt, pReportTimer->seconds);
-
-        reportingTimerStart();
-
-        pReportTimer->pEntry = NULL;
-        pReportTimer->seconds = 0;
-        pReportTimer->minOrMax = 0;
     }
 
     return -1;
@@ -583,7 +917,8 @@ _CODE_ZCL_ static void reportAttrTimerStop(zcl_reportTimerEvt_t *pTimerEvt)
 
         pTimerEvt->pEntry = NULL;
         pTimerEvt->seconds = 0;
-        pTimerEvt->minOrMax = 0;
+        /* retrySec survives: it belongs to the entry, not to the wait, so a
+         * re-arm for an earlier deadline must not shorten the backoff. */
     }
 }
 
@@ -602,75 +937,45 @@ _CODE_ZCL_ static void reportAttrTimerStart(void)
         reportCfgInfo_t *pEntry = &reportingTab.reportCfgInfo[i];
         zcl_reportTimerEvt_t *pTimerEvt = &reportTimer[i];
 
-        if (pEntry->used && (pEntry->maxInterval != 0xFFFF) &&
-            zb_bindingTblSearched(pEntry->clusterID, pEntry->endPoint)) {
-            u16 seconds = 0;
-            u8 minOrMax = 1;
-
-            zclAttrInfo_t *pAttrEntry = zcl_findAttribute(pEntry->endPoint, pEntry->clusterID, pEntry->attrID);
-            u8 dataLen = zcl_getAttrSize(pAttrEntry->type, pAttrEntry->data);
-            dataLen = (dataLen > REPORTABLE_CHANGE_MAX_ANALOG_SIZE) ? (REPORTABLE_CHANGE_MAX_ANALOG_SIZE) : (dataLen);
-
-            if ((!zcl_analogDataType(pAttrEntry->type) && memcmp(pEntry->prevData, pAttrEntry->data, dataLen)) ||
-                (zcl_analogDataType(pAttrEntry->type) && reportableChangeValueChk(pAttrEntry->type, pAttrEntry->data,
-                                                                                  pEntry->prevData, pEntry->reportableChange))) {
-                //update for the next comparison
-                memcpy(pEntry->prevData, pAttrEntry->data, dataLen);
-
-                if (pEntry->minInterval) {
-                    if (pEntry->minInterval != 0xFFFF && !pEntry->maxInterval) {
-                        reportAttrTimerStop(pTimerEvt);
-                        pEntry->minIntCnt = 0;
-                        reportingTimerStart();
-                        continue;
-                    }
-
-                    if (pTimerEvt->pEntry && (pTimerEvt->minOrMax == 1)) {
-                        reportAttrTimerStop(pTimerEvt);
-                    }
-
-                    seconds = pEntry->minInterval;
-                    minOrMax = 0;
-                } else {
-                    reportAttrTimerStop(pTimerEvt);
-
-                    pEntry->minIntCnt = 0;
-
-                    reportingTimerStart();
-                    continue;
-                }
-            } else {
-                if (pEntry->maxInterval) {
-                    if (pTimerEvt->pEntry && (pTimerEvt->minOrMax == 1) &&
-                       (pTimerEvt->seconds != pEntry->maxInterval)) {
-                        reportAttrTimerStop(pTimerEvt);
-                    }
-
-                    seconds = pEntry->maxInterval;
-                    minOrMax = 1;
-                } else {
-                    if (pTimerEvt->pEntry && (pTimerEvt->minOrMax == 1)) {
-                        reportAttrTimerStop(pTimerEvt);
-                    }
-
-                    continue;
-                }
-            }
-
-            if (!pTimerEvt->pEntry) {
-                APP_DEBUG(REPORT_DEBUG_ENABLE, "SET_Timer: cID = %x, attrID = %x, sec = %d\r\n",
-                      pEntry->clusterID, pEntry->attrID, seconds);
-
-                pTimerEvt->pEntry = pEntry;
-                pTimerEvt->seconds = seconds;
-                pTimerEvt->minOrMax = minOrMax;
-                pTimerEvt->timer.cb = reportAttrTimerCb;
-                pTimerEvt->timer.data = (void *)pTimerEvt;
-                ev_on_timer(&pTimerEvt->timer, seconds * 1000);
-            }
-        } else {
+        if (!reportEntryServiceable(pEntry)) {
+            reportTimerAccount(pTimerEvt);
             reportAttrTimerStop(pTimerEvt);
+            continue;
         }
+
+        zclAttrInfo_t *pAttrEntry = zcl_findAttribute(pEntry->endPoint, pEntry->clusterID, pEntry->attrID);
+        if (!pAttrEntry) {
+            reportTimerAccount(pTimerEvt);
+            reportAttrTimerStop(pTimerEvt);
+            continue;
+        }
+
+        if (reportEntryDue(pEntry, pTimerEvt, pAttrEntry)) {
+            /* Eligible now; the dispatcher re-checks the value and the minimum
+             * interval again at submission time. */
+            reportTimerAccount(pTimerEvt);
+            reportAttrTimerStop(pTimerEvt);
+            reportingTimerStart();
+            continue;
+        }
+
+        u16 next = reportEntryNextEventSec(pEntry, pTimerEvt);
+
+        if (next == 0xFFFF) {
+            reportTimerAccount(pTimerEvt);
+            reportAttrTimerStop(pTimerEvt);
+            continue;
+        }
+
+        if ((pTimerEvt->pEntry == pEntry) && (pTimerEvt->seconds == next)) {
+            continue;                               /* already waiting for it */
+        }
+
+        /* Account the time already spent before restarting the wait, so a
+         * re-arm for an earlier deadline cannot swallow it. */
+        reportTimerAccount(pTimerEvt);
+        reportAttrTimerStop(pTimerEvt);
+        reportAttrTimerArm(pTimerEvt, pEntry, next);
     }
 }
 
