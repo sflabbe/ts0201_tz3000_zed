@@ -7,7 +7,7 @@ infrastructure.
 | Phase | Title | Status | Scope |
 |---|---|---|---|
 | F00 | Reproducible baseline build | **Done** | Documented, pinned build environment for the unmodified upstream firmware; toolchain provenance; reference comparison; difference classification; OTA format documentation; verification that the original Windows TC32 `1.3` package reproduces the release byte for byte. No firmware change. |
-| F01 | Regression test infrastructure | Not started | Host-side tests for pure logic, golden-image comparison, CI entry point that builds board 0x15 and checks hashes. Requires the toolchain decision from F00 first. |
+| F01 | Regression test infrastructure | **Done** | Host-side tests for pure logic, golden-image comparison, CI entry point that builds board 0x15 and checks hashes. Requires the toolchain decision from F00 first. |
 | F02 | I2C recovery and measurement validity | Not started | Bus recovery (clock stretching, stuck SDA), timeout handling, rejecting physically impossible measurements at the driver boundary. |
 | F03 | Voltage safety | Not started | Battery/voltage measurement validity: ADC reference handling, plausibility gating, low-voltage behavior. |
 | F04 | Reporting correctness | Not started | Zigbee attribute/reporting conformance: min/max intervals, reportable change, configurable-report handling, no duplicate or stale reports. |
@@ -30,6 +30,18 @@ infrastructure.
 - F00.2: compilation separated from baseline verification, generated artifacts moved
   to `out/artifacts/`, and `bin/` kept as read-only reference data.
 - OTA formats (Tuya migration vs native update) documented read-only.
+
+## F01 - what was delivered
+
+- One command, `./tests/run.sh`: host compiler only, no TC32 and no hardware.
+  81 cases in four suites: 63 pass, 15 reproduce a known defect, 3 blocked.
+- Reporting: the supplied harness is reused; its six scenarios are reproduced
+  exactly, and the four known defects plus the failed-transmission and
+  transient-value behaviour are pinned as deterministic XFAIL cases.
+- Acquisition (`app_sensor_get_period()`), battery arithmetic and CHT8305
+  failure handling have regression coverage; the autonomous On/Off logic and
+  the sensor supply requirement are classified as blocked.
+- No firmware, no build script and no published binary was changed.
 
 ## Gates for later phases
 

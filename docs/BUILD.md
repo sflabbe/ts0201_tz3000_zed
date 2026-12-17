@@ -77,8 +77,10 @@ cross-compiler.
 
 ## 5. Host-side tests
 
-F01 regression tests build with the host compiler (gcc/clang on Linux or WSL) and
-require no TC32 toolchain. `./scripts/build.sh --verify` is the only check that
+F01 regression tests build with the host compiler (gcc/clang on Linux, WSL or
+Git Bash) and require no TC32 toolchain. Run them with `./tests/run.sh` (all
+suites) or `./tests/run.sh <suite>`; results, provenance and mock limitations
+are in `tests/README.md`. `./scripts/build.sh --verify` is the only check that
 reads the published artifacts.
 
 ## 6. Notes

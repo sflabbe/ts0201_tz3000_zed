@@ -43,6 +43,7 @@ Details in `docs/BUILD.md`; expected hashes and limitations in `docs/BASELINE.md
 | `bin/` | published release binaries and OTA images; read-only reference data |
 | `docs/` | `BUILD.md`, `BASELINE.md`, `ROADMAP.md` |
 | `scripts/` | toolchain install, build and verification |
+| `tests/` | host regression suite (F01); `./tests/run.sh`, details in `tests/README.md` |
 
 ## Conventions
 
