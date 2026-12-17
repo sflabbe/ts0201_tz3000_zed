@@ -1,11 +1,18 @@
-# Hardware validation - CHT8305 supply (F03, pending)
+# Hardware validation - consolidated plan (F02, F03, F04, F06; F08 pending)
 
-**Status: pending.** Nothing in this file has been measured. The thresholds in
-`src/include/app_sensor.h` (`SENSOR_UNDERVOLTAGE_MV` 2600 mV,
-`SENSOR_RECOVERY_MV` 2700 mV) are experimental placeholders, the supply topology
-is unknown, and NiMH operation - a project requirement (`AGENTS.md`) - is not
-demonstrated. No result in this repository may claim NiMH compatibility until
-this sweep has been run.
+**Status: one in-situ observation recorded, everything else pending.** The
+thresholds in `src/include/app_sensor.h` (`SENSOR_UNDERVOLTAGE_MV` 2600 mV,
+`SENSOR_RECOVERY_MV` 2700 mV) remain experimental: the supply topology is
+unknown, the ADC error where the gate acts is unmeasured, and NiMH operation - a
+project requirement (`AGENTS.md`) - is not demonstrated. The single observation
+in Step 0 below bounds the ADC error at 2899 mV only, under the original
+firmware; it says nothing about 2200-2600 mV and is not calibration. No result in
+this repository may claim NiMH compatibility until the sweep has been run, and no
+host test in `tests/` is physical evidence.
+
+This file is the consolidated plan for F02, F03, F04 and F06. Execution order,
+equipment, gates and authorisations are in `docs/F08_PLAN.md`; hardware and
+programming facts are in `docs/HARDWARE.md`.
 
 ## Open questions
 
@@ -26,8 +33,8 @@ for the real NiMH case at no cost. Do them first; they may change the sweep.
    a DMM at the cells (and at the CHT8305 `VCC` pad if reachable, which also
    answers question 1), at two or more states of charge. The comparison bounds
    the ADC error; it cannot calibrate it:
-   - the attribute is `(uint8_t)(mv / 100)`, so it is truncated - `3100` means
-     3100-3199 mV, up to 100 mV low by construction;
+   - the attribute is `(uint8_t)(mv / 100)`, so it is truncated - `2800` means
+     2800-2899 mV, up to 100 mV low by construction;
    - `batteryCb()` samples the ADC every `BATTERY_TIMER_INTERVAL`, which is two
      hours (5 s only in a `DEBUG_BATTERY_EN` build), so the value in Zigbee2MQTT
      can be hours older than the pack the DMM is on, and a NiMH pack drifts tens
@@ -48,12 +55,48 @@ for the real NiMH case at no cost. Do them first; they may change the sweep.
    below 2600 mV until the pack is above 2700 mV again; for a monotonic discharge
    that is the whole tail below 2700 mV.
 
-| Date | State of charge | Z2M `voltage` | DMM at cells | DMM at sensor `VCC` | Offset bound |
-|---|---|---|---|---|---|
-| 2026-12-17 | freshly charged | 3100 | | | |
+### The recorded observation (original firmware v1.0.10, board 0x15)
 
-One row is one comparison, and the last column holds a bound, not a value to
+Two freshly charged IKEA LADDA AAA NiMH 700 mAh cells. Source:
+`docs/BATTERY_ESTIMATION.md` section 2.
+
+| Quantity | Value | Source | Note |
+|---|---|---|---|
+| Cell 1 | 1448 mV | DMM | |
+| Cell 2 | 1451 mV | DMM | |
+| Pack | **2899 mV** | DMM | both cells summed |
+| `voltage` attribute | **2800** | Zigbee2MQTT | truncated to 100 mV: covers 2800-2899 mV |
+| `percentage` attribute | **87 %** | Zigbee2MQTT | raw 174; v1.0.10 arithmetic `2200 + 4 x 174 = 2896 mV`, band 2896-2899 mV |
+| Implied ADC error | 0 .. 3 mV high | derivation | only if both readings come from the same acquisition |
+| DMM at sensor `VCC` | not recorded | - | question 1 stays open |
+
+What this observation establishes, and what it does not:
+
+- Both attributes come from one `batteryCb()` call and one `drv_get_adc_data()`
+  sample, so they are consistent with each other: the percentage implies
+  2896-2899 mV and the voltage attribute's truncation band contains it.
+- Against the DMM the implied error is 0-3 mV at 2899 mV - inside the 100 mV
+  margin, and only in the direction that matters.
+- It is one sample, one temperature, one state of charge. `batteryCb()` samples
+  every `BATTERY_TIMER_INTERVAL` (two hours) and battery reporting adds min 1 h /
+  max 6 h, so the DMM reading may be hours newer than the sample: 0-3 mV is a
+  *lower* bound on the true error, not a bound on it. It cannot move a threshold.
+- Nothing near 2200-2600 mV is covered, and that is exactly where the gate acts.
+- The `3100` first report used by an earlier revision of this table is **not
+  evidence** and is removed. Its leading explanation is a retained coordinator
+  value or a surface-charge reading straight off the charger, and the record
+  cannot separate the two (`docs/BATTERY_ESTIMATION.md` section 2).
+- The percentage is on the **original** scale. F06.1 reports 9.5 points lower for
+  the same 2899 mV: a scale change, not a discharge.
+
+One row is one comparison, and the implied error is a bound, not an offset to
 subtract: the gate keeps its integer thresholds.
+
+**Consequence for the 2600/2700 mV gate.** This observation neither confirms nor
+refutes the trip point. It shows that a single sample at 2899 mV is not obviously
+wrong, which is necessary but not sufficient: the gate decides near 2400-2600 mV,
+and the 100 mV margin can only absorb an error that has been measured there. The
+sweep below remains the only measurement that can move these numbers.
 
 ## Two firmwares, two questions
 
@@ -138,3 +181,61 @@ runs on the **F03 build** and validates the protection. Do not mix them.
 
 Out of scope for this phase and for this procedure: battery chemistry detection,
 new Zigbee attributes, configuration frameworks, additional ADC drivers.
+
+## Consolidated requirements from F02, F03, F04 and F06
+
+Unmeasured unless stated. Gate IDs match `docs/F08_PLAN.md`.
+
+| # | Requirement | Source | Measurement | Gate |
+|---|---|---|---|---|
+| 1 | Sensor supply topology | F03 Q1 | continuity plus simultaneous DMM at the CHT8305 `VCC` pad and at the cells | G1 |
+| 2 | ADC accuracy on the supply node | F03 Q2 | DMM against `voltage_raw` in a `DEBUG_BATTERY_EN` build at 3000/2800/2600/2500/2400/2300/2200 mV, 30 samples per step | G1 |
+| 3 | CHT8305 sweep, ungated firmware | F03 Q3, Q4 | 3000 -> 2200 mV in 100 mV steps with fine steps around the first deviation, reference thermometer alongside | G2 |
+| 4 | CHT8305 sweep, gated firmware | F03 Q5 | the same supply steps on the F03 build: trip point, invalid values, recovery without a reset | G2 |
+| 5 | Invalid measurement handling in the consumers | F02, F03 | force an invalidation, record what Zigbee2MQTT, Home Assistant and Equinox display, then recovery | G3 |
+| 6 | I2C failure and recovery | F02 | hold SDA low or remove sensor power for 1, 2, 3 and 10 acquisitions; observe failures, invalidation, re-init, recovery | G4 |
+| 7 | Reporting timing, min/max spacing | F04 row 1 | 24 h coordinator log per attribute; >= 95 % of consecutive reports within `[min, max + 1 s]`, none below the minimum | G5 |
+| 8 | Periodic report with an unchanged value | F04 row 2 | 24 h in still air: one report per `maxInterval` per attribute, value unchanged | G5 |
+| 9 | Configuration persistence | F04 | change intervals and offsets, power-cycle, verify NV restore and timer reconciliation | G5 |
+| 10 | Failed submissions | F04 row 5 | pull the coordinator during a reporting window; the change is delivered after rejoin, not lost | G5 |
+| 11 | Physical MCU wake-ups and energy | F04 row 3 | current trace over >= 1 h in the constant and noise cases; count radio events and wakes; compare against the 288 reports per attribute per day model | G6 |
+| 12 | Reportable change 0.05 / 0.10 / 0.15 / 0.20 degC | F04 row 8 | 24 h at constant ambient per threshold, change-driven reports counted | G7 |
+| 13 | Thermal response and acquisition latency | F04, F05 | step response against a reference sensor: t63, t90, and the delay from a step to the first report | G8 |
+| 14 | NiMH usable runtime | F03, F06 | full discharge on the deployed build with voltage and validity transitions logged, plus the measured current model | G9 |
+| 15 | Battery percentage telemetry migration | F06 | F06.1 versus v1.0.10 at three states of charge; verify the single step and the anchors | G10 |
+
+Rules for every row: two builds (ungated for sensor characterisation, gated for
+protection validation), no calibration claim from a single comparison, and no
+result recorded without the DMM reading beside it.
+
+## BLOCKED test mapping
+
+The seven `BLOCKED` cases of `tests/README.md`, and the evidence that closes each.
+
+| # | BLOCKED case | Evidence required | Gate |
+|---|---|---|---|
+| 1 | How Zigbee2MQTT renders `0x8000` / `0xFFFF` | force an invalidation; record the MQTT payload, the HA entity state and Equinox | G3 |
+| 2 | CHT8305 `VCC` versus the node `drv_get_adc_data()` measures | continuity plus simultaneous DMM at the sensor `VCC` pad and at the cells | G1 |
+| 3 | ADC accuracy on the supply node | sweep steps at 2600-2200 mV with `voltage_raw` logged | G1 |
+| 4 | Cost of the extra ADC sample | current trace of an acquisition with and without the gate, or the supply pulse shape | G6 |
+| 5 | Behaviour at a real 2.2 .. 2.5 V supply | sweep steps below 2500 mV on both builds; validity transitions and the 2200 mV protection | G2 |
+| 6 | Operation across the NiMH discharge cycle | one full discharge with `voltage` and validity logged | G9 |
+| 7 | `minInterval` `0xFFFF` with `maxInterval` 0 | **not a hardware case**: a parser-level host harness, or a coordinator sending the pair plus a sniffer log | - |
+
+Row 7 is test infrastructure, not bench time: the SDK normalises the pair before
+the reporting table (`zcl.c:1806-1822`), so no device observation can reach the
+table-level behaviour.
+
+## Corrections to earlier statements
+
+| Statement | Where | Correction |
+|---|---|---|
+| "Nothing in this file has been measured" | this file, header | one in-situ observation exists; everything else is pending |
+| fresh-charge row `voltage` 3100 | this file, Step 0 | replaced by 2899 mV DMM / 2800 / 87 %; the 3100 value is not evidence |
+| "2 years at 10 s, 8 years at 60 s" | `README.md`, "Consumption" | an upstream estimate from a consumption model, never measured on this hardware; do not repeat it as validated |
+| 288 reports per attribute per day | `docs/REPORTING.md` 9.3 | a host simulation of the production translation unit, not airtime and not a radio measurement |
+| the sensor is fed from the node the ADC monitors | `docs/ROADMAP.md`, F03 | still an assumption; G1 is the test |
+| temperature wake count rises 5.6 % | `docs/REPORTING.md` 9.5 | software timer callbacks in the model, not physical MCU wake-ups |
+
+None of these corrections changes firmware behaviour, a test expectation or the
+host suite.

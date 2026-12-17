@@ -22,7 +22,7 @@ sequence, and F04 continues into F04.1.
 | F05 | Independent acquisition | **Conditional — assessed, not implemented (SKIP)** | Decouple measurement cadence from reporting cadence; sampling schedule independent of network activity. |
 | F06 | Battery estimation | **Implementation accepted** | Arithmetic correction of the battery percentage mapping: exact scaling of the declared voltage window, saturation, and the curve with its assumptions documented. Chemistry-specific estimation is deferred and is not part of this phase. |
 | F07 | Measurement diagnostics | **Conditional — assessed, not implemented (DEFER)** | Counters/hooks for measurement errors, I2C failures, resets; observable without a UART build. |
-| F08 | Hardware validation and OTA | Not started | Bench validation against physical sensors, power measurements, OTA round-trip on real hardware, release packaging. Includes the reporting-threshold evaluation handed over by F04 (`docs/REPORTING.md` section 10, row 8): whether the deployed reportable change should stay, decided from the real noise floor and airtime cost. |
+| F08 | Hardware validation and OTA | **F08.0 preparation complete — hardware validation pending** | Bench validation against physical sensors, power measurements, OTA round-trip on real hardware, release packaging. Includes the reporting-threshold evaluation handed over by F04 (`docs/REPORTING.md` section 10, row 8): whether the deployed reportable change should stay, decided from the real noise floor and airtime cost. |
 
 ## F00 - what was delivered
 
@@ -420,6 +420,57 @@ measures. If the bench shows none, that item becomes `SKIP` as well.
 - Nothing in F05 or F07 is authorised before the F08 hardware results, and no
   code, test, attribute, converter or configuration change follows from this
   assessment. Awaiting orchestrator review.
+
+## F08.0 - preparation delivered
+
+Research and documentation only: no firmware, test, converter or configuration
+change, no version field touched, and nothing read from, written to, staged or
+flashed on a device. New documents: `docs/HARDWARE.md` (pins, programmer,
+flash map, backup and recovery), `docs/OTA.md` (image format, version gating,
+rollback, coordinator delivery), `docs/F08_PLAN.md` (equipment, gates, sequence,
+acceptance, authorisations). `docs/VALIDATION.md` is now the consolidated plan
+for F02, F03, F04 and F06.
+
+- **Pin map verified** for board `0x15` from the board header and the SDK:
+  I2C PC2/PC3, ADC PC5, LED PB4, power LED PA0, button PC0, UART PB1, and SWS on
+  **PA7** (`AS_SWIRE`, 1 MOhm pull-up) - the application never reconfigures it.
+  Whether the PCB exposes a PA7 pad is **assumed**, not verified: the photographs
+  in `doc/images/` are unlabelled. A pinout is not transferred from another
+  TLSR8258 board.
+- **Flash map verified** from `drv_nv.h` and `comm_cfg.h`: application at `0x0`
+  (`BOOT_LOADER_MODE = 0`, so `flash0` is correct and `flash8000` /
+  `flash-bootloader` are not), NV at `0x34000`, OTA slot at `0x40000` (208 KB
+  limit), MAC/IEEE and factory calibration at `0x76000`/`0x77000`, factory-reset
+  byte at `0x79000`. The 512 KB capacity is a build assumption until the JEDEC ID
+  is read.
+- **OTA identity and limits verified**: native `0x6565`/`0x0215`/`0x10103001`
+  versus Tuya migration `0x1141`/`0xD3A3`/`0x1111114b`; container is 56-byte ZCL
+  header + 6-byte sub-element + payload (`154,484 + 62 = 154,546`, checked
+  against the published file); the firmware image's version, `TLNK` flag, length
+  and trailing CRC32 were recomputed and match.
+- **Version rule verified in `ota.c`**: manufacturer and image type must match,
+  an **equal** file version is silently ignored, a **lower** one is accepted
+  because the WWAH downgrade guard is compiled out. Consequence: an experimental
+  image built from this tree with the unchanged version **cannot be installed by
+  OTA at all**, and rollback by OTA depends on raising a version or on the
+  coordinator serving a lower one. Report the SWire restore as the guaranteed
+  rollback; `docs/OTA.md` lists four paths with their limits.
+- **Recorded telemetry corrected.** `docs/VALIDATION.md` now carries the in-situ
+  observation from the original v1.0.10 firmware - 2899 mV DMM at the cells,
+  `voltage` 2800, `percentage` 87 % - and the earlier `3100` row is removed as
+  non-evidence. The implied ADC error is 0-3 mV at 2899 mV only, does not cover
+  2200-2600 mV where the gate acts, and is a bound, not a calibration.
+- **All seven `BLOCKED` tests mapped** to the evidence that closes them
+  (`docs/VALIDATION.md`). Six need the bench; the seventh (`minInterval` `0xFFFF`
+  with `maxInterval` 0) is test infrastructure, not hardware, and must not be
+  scheduled as bench time.
+- **Execution plan** (`docs/F08_PLAN.md`): recovery gates R1-R4 before any write,
+  then gates G1-G12 split into mandatory release gates and optional
+  characterisation, with acceptance criteria, evidence per gate, nine activities
+  that need explicit authorisation, and stop conditions.
+- Status: preparation complete, **no device action taken**, awaiting orchestrator
+  review. The first bench step is R1 (chip and flash identification), which
+  requires authorisation A1.
 
 ## Gates for later phases
 
