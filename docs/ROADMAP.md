@@ -1,0 +1,38 @@
+# Roadmap
+
+Phases are executed strictly in order. A phase starts only when the previous one is
+accepted; F00 established the baseline and did not implement anything beyond build
+infrastructure.
+
+| Phase | Title | Status | Scope |
+|---|---|---|---|
+| F00 | Reproducible baseline build | **Done** (completed by F00.1) | Documented, pinned build environment for the unmodified upstream firmware; toolchain provenance; reference comparison; difference classification; OTA format documentation; verification that the original Windows TC32 `1.3` package reproduces the release byte for byte. No firmware change. |
+| F01 | Regression test infrastructure | Not started | Host-side tests for pure logic, golden-image comparison, CI entry point that builds board 0x15 and checks hashes. Requires the toolchain decision from F00 first. |
+| F02 | I2C recovery and measurement validity | Not started | Bus recovery (clock stretching, stuck SDA), timeout handling, rejecting physically impossible measurements at the driver boundary. |
+| F03 | Voltage safety | Not started | Battery/voltage measurement validity: ADC reference handling, plausibility gating, low-voltage behavior. |
+| F04 | Reporting correctness | Not started | Zigbee attribute/reporting conformance: min/max intervals, reportable change, configurable-report handling, no duplicate or stale reports. |
+| F05 | Independent acquisition | Not started | Decouple measurement cadence from reporting cadence; sampling schedule independent of network activity. |
+| F06 | Battery estimation | Not started | Model-based battery percentage instead of linear mapping; document the curve and its assumptions. |
+| F07 | Measurement diagnostics | Not started | Counters/hooks for measurement errors, I2C failures, resets; observable without a UART build. |
+| F08 | Hardware validation and OTA | Not started | Bench validation against physical sensors, power measurements, OTA round-trip on real hardware, release packaging. |
+
+## F00 - what was delivered
+
+- Toolchain identified, pinned and checksum-verified (`scripts/install-tc32.sh`);
+  documented in `docs/BUILD.md`.
+- One build command and one verification command for board `0x15`.
+- The original Windows TC32 `4.5.1-tc32-1.3` package with the release build date
+  reproduces the published binary and both OTA images byte for byte, twice, from
+  independent checkouts (`docs/BASELINE.md`).
+- OTA formats (Tuya migration vs native update) documented read-only.
+
+## Gates for later phases
+
+1. Toolchain: the Windows TC32 `1.3` package is canonical and reproduces the
+   released artifacts. There is no Linux firmware build; F01 host tests use the
+   host compiler only.
+2. The broken build-date derivation in the makefile. It must not be "fixed" as a
+   side effect of a behavior phase; it needs its own decision because it changes a
+   reported ZCL attribute.
+3. No phase may change bootloader, flash layout or persistent configuration without
+   an explicit migration story.
