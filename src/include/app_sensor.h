@@ -20,8 +20,19 @@ typedef enum {
     SENSOR_ERR_ID,
 } sensor_error_t;
 
+/* ZCL "invalid" values of the measured attributes: 0x8000 for the int16
+ * temperature, 0xFFFF for the uint16 relative humidity. They are also the
+ * power-on values in src/app_endpoint_cfg.c. */
+#define SENSOR_TEMPERATURE_INVALID      ((int16_t)0x8000)
+#define SENSOR_HUMIDITY_INVALID         ((uint16_t)0xFFFF)
+
+/* Consecutive failed acquisitions after which the measurement is invalidated
+ * and the sensor is reinitialised on the next acquisition. */
+#define SENSOR_FAILURE_LIMIT            3
+
 sensor_error_t app_sensor_init();
 void    app_sensor_measurement();
+bool    app_sensor_measurement_valid();
 void    app_sensor_set_temperature();
 void    app_sensor_set_humidity();
 uint16_t app_sensor_get_period();

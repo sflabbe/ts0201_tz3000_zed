@@ -34,7 +34,7 @@ dependencies are stubbed.
 | `reporting` | `src/zigbee/zcl/zcl_reporting.c` (included as a unit so its statics are reachable) | `tests/mock/zcl_include.h`, scheduler in `reporting_test.c` |
 | `acquisition` | `src/app_sensor.c`, `src/zigbee/zcl/zcl_reporting.c`, `src/sensors/cht8305.c` | `tests/mock/stub.c` |
 | `battery` | `src/app_battery.c` (included; `get_battery_level()` is static) | `tests/battery/mock/` |
-| `sensor` | `src/sensors/cht8305.c` (own device model) and `src/app_sensor.c` (I2C model) | `tests/mock/stub.c` |
+| `sensor` | `src/sensors/cht8305.c` (own device model), `src/app_sensor.c` (I2C model), `src/app_on_off.c` (APS/ZCL command model) | `tests/mock/stub.c` |
 
 Nothing under `src/` was modified. Sources are read only.
 
@@ -90,6 +90,25 @@ the SDK and vendor documentation before being classified:
   `app_sensor_get_period()` fall back to the configured period because the
   missing cluster contributes 0 to the `min()`.
 
+## Measurement validity (F02)
+
+`src/app_sensor.c` keeps two independent states: `inited` (the driver answered)
+and `valid` (an acquisition succeeded). A successful init never sets `valid`;
+every acquisition that returns `SENSOR_OK` sets it and clears the failure count.
+`SENSOR_FAILURE_LIMIT` (3) consecutive failures publish the ZCL invalid values
+(temperature `0x8000`, humidity `0xFFFF`), clear `valid` and leave `inited`
+false, so the next acquisition reinitialises once. No timestamp is stored:
+freshness is the flag plus the counter, and nothing in the firmware would read
+a timestamp. `app_sensor_set_temperature()`/`_humidity()` refuse to republish
+when the measurement is not valid, and `src/app_on_off.c` treats the invalid
+values as "hold the current state, cancel the repeat command".
+
+Two F01 assumptions were wrong and are gone: keeping the last raw values after
+a failed acquisition is acceptable (the status is the contract), and a
+different published value is not proof of invalidation. The three F01 XFAILs
+in this suite are now PASS cases for invalidation, bounded recovery and
+On/Off gating; the reporting and battery XFAILs are untouched.
+
 ## Mock limitations
 
 - Reporting: no sleep or poll jitter, no retransmission, no APS fragmentation,
@@ -101,9 +120,12 @@ the SDK and vendor documentation before being classified:
   timing, clock stretching, arbitration, address NAK or electrical faults.
 - ZCL attribute layer: `zcl_setAttrVal()` records the value; there is no
   attribute table, discovery, reporting engine or coordinator.
-- No ADC or supply model: battery voltage is an input value, and the CHT8305
-  2.5 V minimum is not simulated. Neither is the autonomous On/Off state
-  machine, which needs `app_on_off.c` with APS and group/binding access.
+- On/Off control: the APS group table is empty and the binding table is a
+  two-slot stub the test fills; commands are captured at
+  `zcl_onOff_on/off/toggle()`, so no frame, address resolution or timer
+  expiry is modelled. `TL_ZB_TIMER_SCHEDULE()` only counts.
+- No ADC or supply model: battery voltage is an input value and the CHT8305
+  2.5 V minimum is not simulated.
 - Delays are counted, not taken; time in the reporting suite is simulated
   milliseconds, not wall clock.
 
@@ -111,7 +133,7 @@ the SDK and vendor documentation before being classified:
 
 | Case | Reason |
 |---|---|
-| invalid or start-up measurements reaching the On/Off logic | `app_on_off.c` reads ZCL attributes and sends commands through APS; needs stack mocks or a Zigbee2MQTT integration test |
+| how Zigbee2MQTT renders 0x8000/0xFFFF | needs a running coordinator; ZCL defines both as invalid, the converter behaviour is not verifiable here |
 | CHT8305 supply below 2.5 V | no voltage gate exists in the acquisition path; needs bench validation of the sensor |
 | `minInterval` `0xFFFF` with `maxInterval` 0 | normalised by the ZCL parser before the reporting table |
 

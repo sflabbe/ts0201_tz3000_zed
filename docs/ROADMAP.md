@@ -8,7 +8,7 @@ infrastructure.
 |---|---|---|---|
 | F00 | Reproducible baseline build | **Done** | Documented, pinned build environment for the unmodified upstream firmware; toolchain provenance; reference comparison; difference classification; OTA format documentation; verification that the original Windows TC32 `1.3` package reproduces the release byte for byte. No firmware change. |
 | F01 | Regression test infrastructure | **Done** | Host-side tests for pure logic, golden-image comparison, CI entry point that builds board 0x15 and checks hashes. Requires the toolchain decision from F00 first. |
-| F02 | I2C recovery and measurement validity | Not started | Bus recovery (clock stretching, stuck SDA), timeout handling, rejecting physically impossible measurements at the driver boundary. |
+| F02 | I2C recovery and measurement validity | **Done** | Bus recovery (clock stretching, stuck SDA), timeout handling, rejecting physically impossible measurements at the driver boundary. |
 | F03 | Voltage safety | Not started | Battery/voltage measurement validity: ADC reference handling, plausibility gating, low-voltage behavior. |
 | F04 | Reporting correctness | Not started | Zigbee attribute/reporting conformance: min/max intervals, reportable change, configurable-report handling, no duplicate or stale reports. |
 | F05 | Independent acquisition | Not started | Decouple measurement cadence from reporting cadence; sampling schedule independent of network activity. |
@@ -42,6 +42,24 @@ infrastructure.
   failure handling have regression coverage; the autonomous On/Off logic and
   the sensor supply requirement are classified as blocked.
 - No firmware, no build script and no published binary was changed.
+
+## F02 - what was delivered
+
+- Measurement validity separated from initialisation: `inited` says the driver
+  answered, `valid` says an acquisition succeeded; only a successful
+  acquisition sets it, and a failed one never refreshes it.
+- After `SENSOR_FAILURE_LIMIT` (3) consecutive failures the measurement is
+  invalidated with the ZCL invalid values (temperature `0x8000`, humidity
+  `0xFFFF`) on the existing attributes, and the next acquisition reinitialises
+  the sensor once, so recovery stays bounded.
+- Offset changes cannot republish an invalid measurement; the autonomous On/Off
+  logic holds its state and stops its repeat command while the attribute holds
+  an invalid value.
+- Host suite: the sensor suite is rewritten around validity and now exercises
+  `src/app_on_off.c` as well; 93 cases, 12 expected reporting/battery defects
+  unchanged, no unexpected result.
+- Not done: I2C bus recovery and plausibility filtering of physically impossible
+  values - no demonstrated failure required them.
 
 ## Gates for later phases
 

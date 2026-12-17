@@ -209,6 +209,10 @@ static void proc_temp_onoff(uint8_t ep) {
                     sw_onoff[idx] = IDLE;
                 }
             }
+        } else if (tempAttrs->value == SENSOR_TEMPERATURE_INVALID) {
+            /* No valid temperature: hold the current state and stop repeating
+             * a command that was derived from a measurement. */
+            if(timerTempEvt) TL_ZB_TIMER_CANCEL(&timerTempEvt);
         } else {
             if (config.read_sensors_period <= seconds) seconds *= 1000;
             else seconds = config.read_sensors_period * 1000;
@@ -316,6 +320,10 @@ static void proc_hum_onoff(uint8_t ep) {
                     sw_onoff[idx] = IDLE;
                 }
             }
+        } else if (humAttrs->value == SENSOR_HUMIDITY_INVALID) {
+            /* No valid humidity: hold the current state and stop repeating
+             * a command that was derived from a measurement. */
+            if(timerHumEvt) TL_ZB_TIMER_CANCEL(&timerHumEvt);
         } else {
             if (config.read_sensors_period <= seconds) seconds *= 1000;
             else seconds = config.read_sensors_period * 1000;

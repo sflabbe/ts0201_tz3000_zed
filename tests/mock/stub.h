@@ -37,6 +37,15 @@ typedef struct {
     u8 send_status;              /* status returned by zcl_sendReportAttrsCmd() */
 
     int binding;                 /* result of zb_bindingTblSearched() */
+
+    /* Autonomous On/Off control (src/app_on_off.c). */
+    int one_device;              /* result of onoff_get_one_device()          */
+    int bind_idle;               /* result of app_edle_bind_tbl()             */
+    int n_onoff_cmd;             /* commands issued through cmdOnOff()        */
+    u8  last_onoff_cmd;          /* ZCL_CMD_ONOFF_* of the last command       */
+    u8  last_onoff_ep;
+    int n_timer_post;            /* TL_ZB_TIMER_SCHEDULE() calls              */
+    int n_timer_cancel;          /* TL_ZB_TIMER_CANCEL() calls that cancelled */
 } stub_t;
 
 extern stub_t g_stub;

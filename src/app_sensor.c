@@ -2,10 +2,12 @@
 
 typedef struct {
     uint8_t (*init)();
-    void    (*measurement)();
+    sensor_error_t (*measurement)();
     void    (*set_temperature)();
     void    (*set_humidity)();
     bool    inited;
+    bool    valid;              /* a valid measurement is available        */
+    uint8_t failures;           /* consecutive failed acquisitions         */
     int16_t temperature;
     int16_t humidity;
 } sensor_t;
@@ -158,7 +160,7 @@ static void app_cht8305_set_humidity() {
     zcl_setAttrVal(APP_ENDPOINT1, ZCL_CLUSTER_MS_RELATIVE_HUMIDITY, ZCL_RELATIVE_HUMIDITY_MEASUREMENT_ATTRID_MEASUREDVALUE, (uint8_t*)&humidity);
 }
 
-static void app_cht8305_measurement() {
+static sensor_error_t app_cht8305_measurement() {
 
     app_i2c_init();
 
@@ -174,6 +176,8 @@ static void app_cht8305_measurement() {
         app_cht8305_set_temperature();
         app_cht8305_set_humidity();
     }
+
+    return (sensor_error_t)ret;
 }
 
 #elif (SENSOR_USED == SENSOR_SHT30)
@@ -272,7 +276,7 @@ static void app_sht30_set_humidity() {
     zcl_setAttrVal(APP_ENDPOINT1, ZCL_CLUSTER_MS_RELATIVE_HUMIDITY, ZCL_RELATIVE_HUMIDITY_MEASUREMENT_ATTRID_MEASUREDVALUE, (uint8_t*)&humidity);
 }
 
-static void app_sht30_measurement() {
+static sensor_error_t app_sht30_measurement() {
 
     app_i2c_init();
 
@@ -288,6 +292,8 @@ static void app_sht30_measurement() {
         app_sht30_set_temperature();
         app_sht30_set_humidity();
     }
+
+    return (sensor_error_t)ret;
 }
 
 #elif (SENSOR_USED == SENSOR_SHT40)
@@ -387,7 +393,7 @@ static void app_sht40_set_humidity() {
     zcl_setAttrVal(APP_ENDPOINT1, ZCL_CLUSTER_MS_RELATIVE_HUMIDITY, ZCL_RELATIVE_HUMIDITY_MEASUREMENT_ATTRID_MEASUREDVALUE, (uint8_t*)&humidity);
 }
 
-static void app_sht40_measurement() {
+static sensor_error_t app_sht40_measurement() {
 
     uint8_t ret = sht40_readSensor();
 
@@ -401,6 +407,8 @@ static void app_sht40_measurement() {
         app_sht40_set_temperature();
         app_sht40_set_humidity();
     }
+
+    return (sensor_error_t)ret;
 }
 
 #elif (SENSOR_USED == SENSOR_AHT20)
@@ -515,7 +523,7 @@ static void app_aht20_set_humidity() {
     zcl_setAttrVal(APP_ENDPOINT1, ZCL_CLUSTER_MS_RELATIVE_HUMIDITY, ZCL_RELATIVE_HUMIDITY_MEASUREMENT_ATTRID_MEASUREDVALUE, (uint8_t*)&humidity);
 }
 
-static void app_aht20_measurement() {
+static sensor_error_t app_aht20_measurement() {
 
     uint8_t ret = aht20_readSensor();
 
@@ -530,6 +538,8 @@ static void app_aht20_measurement() {
         app_aht20_set_humidity();
         if (sensor.temperature == -5000 && sensor.humidity == 9990) sensor.inited = false;
     }
+
+    return (sensor_error_t)ret;
 }
 
 #endif /* SENSOR_USED */
@@ -563,6 +573,8 @@ sensor_error_t app_sensor_init() {
 #endif
 
     sensor.inited = false;
+    sensor.valid = false;       /* only a successful acquisition is valid   */
+    sensor.failures = 0;
 
     ret = sensor.init();
 
@@ -573,19 +585,53 @@ sensor_error_t app_sensor_init() {
     return ret;
 }
 
+/* Publish the ZCL invalid values, so a consumer can tell an obsolete
+ * measurement from an unchanged but valid one. */
+static void app_sensor_invalidate() {
+    int16_t temperature = SENSOR_TEMPERATURE_INVALID;
+    uint16_t humidity = SENSOR_HUMIDITY_INVALID;
+
+    zcl_setAttrVal(APP_ENDPOINT1, ZCL_CLUSTER_MS_TEMPERATURE_MEASUREMENT,
+                   ZCL_TEMPERATURE_MEASUREMENT_ATTRID_MEASUREDVALUE, (uint8_t*)&temperature);
+    zcl_setAttrVal(APP_ENDPOINT1, ZCL_CLUSTER_MS_RELATIVE_HUMIDITY,
+                   ZCL_RELATIVE_HUMIDITY_MEASUREMENT_ATTRID_MEASUREDVALUE, (uint8_t*)&humidity);
+}
+
 void app_sensor_measurement() {
     if (!sensor.inited) {
-        if (app_sensor_init() == SENSOR_OK) sensor.measurement();
-    } else sensor.measurement();
+        if (app_sensor_init() != SENSOR_OK) return;
+    }
+
+    if (sensor.measurement() == SENSOR_OK) {
+        sensor.valid = true;
+        sensor.failures = 0;
+        return;
+    }
+
+    /* The last raw values are kept, but they are not fresh: after
+     * SENSOR_FAILURE_LIMIT consecutive failures the measurement is declared
+     * obsolete and reinitialisation is left to the next acquisition. */
+    if (++sensor.failures >= SENSOR_FAILURE_LIMIT) {
+        sensor.failures = 0;
+        sensor.inited = false;
+        if (sensor.valid) {
+            sensor.valid = false;
+            app_sensor_invalidate();
+        }
+    }
+}
+
+bool app_sensor_measurement_valid() {
+    return sensor.valid;
 }
 
 void  app_sensor_set_temperature() {
-    if (!sensor.inited) return;
+    if (!sensor.inited || !sensor.valid) return;
     sensor.set_temperature();
 }
 
 void app_sensor_set_humidity() {
-    if (!sensor.inited) return;
+    if (!sensor.inited || !sensor.valid) return;
     sensor.set_humidity();
 }
 

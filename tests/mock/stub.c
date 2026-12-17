@@ -13,11 +13,21 @@ config_t   config;
 app_ctx_t  g_appCtx;
 u8         reg_i2c_status;
 
+zcl_temperatureAttr_t    g_zcl_temperatureAttrs;
+zcl_humidityAttr_t       g_zcl_humidityAttrs;
+zcl_onOffSwitchCfgAttr_t g_zcl_onOffSwitchCfgAttrs[2];
+
+#define STUB_TIMER_POOL     4
+static ev_timer_event_t  timer_pool[STUB_TIMER_POOL];
+static aps_binding_entry_t bind_tbl[APS_BINDING_TABLE_NUM];
+
 void stub_reset(void)
 {
     memset(&g_stub, 0, sizeof(g_stub));
     memset(&config, 0, sizeof(config));
     memset(&g_appCtx, 0, sizeof(g_appCtx));
+    memset(timer_pool, 0, sizeof(timer_pool));
+    memset(bind_tbl, 0, sizeof(bind_tbl));
     reg_i2c_status = 0;
 
     g_stub.present   = 1;
@@ -25,6 +35,27 @@ void stub_reset(void)
     g_stub.raw_hum   = 0x8000;
     g_stub.send_status = 0;     /* ZCL_STA_SUCCESS */
     g_stub.binding = 1;
+
+    /* Power-on attribute values, as in src/app_endpoint_cfg.c:249-307 and
+     * src/zigbee/zcl/zcl_onoffSwitchCfg.c. */
+    memset(&g_zcl_temperatureAttrs, 0, sizeof(g_zcl_temperatureAttrs));
+    g_zcl_temperatureAttrs.value = 0x8000;
+    g_zcl_temperatureAttrs.minValue = -4000;
+    g_zcl_temperatureAttrs.maxValue = 12500;
+    g_zcl_temperatureAttrs.temperature_onoff = DEFAULT_TEMPERATURE_ONOFF;
+    g_zcl_temperatureAttrs.temperature_onoff_low = DEFAULT_TEMPERATURE_ONOFF_MIN;
+    g_zcl_temperatureAttrs.temperature_onoff_high = DEFAULT_TEMPERATURE_ONOFF_MAX;
+
+    memset(&g_zcl_humidityAttrs, 0, sizeof(g_zcl_humidityAttrs));
+    g_zcl_humidityAttrs.value = 0xFFFF;
+    g_zcl_humidityAttrs.maxValue = 10000;
+    g_zcl_humidityAttrs.humidity_onoff = DEFAULT_HUMIDITY_ONOFF;
+    g_zcl_humidityAttrs.humidity_onoff_low = DEFAULT_HUMIDITY_ONOFF_MIN;
+    g_zcl_humidityAttrs.humidity_onoff_high = DEFAULT_HUMIDITY_ONOFF_MAX;
+
+    memset(g_zcl_onOffSwitchCfgAttrs, 0, sizeof(g_zcl_onOffSwitchCfgAttrs));
+    g_zcl_onOffSwitchCfgAttrs[0].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    g_zcl_onOffSwitchCfgAttrs[1].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
 }
 
 /* ---------------------------------------------------------------- timers */
@@ -235,4 +266,97 @@ void app_setPollRate(uint32_t sec)
 {
     (void)sec;
     g_stub.n_poll++;
+}
+
+/* --------------------------------------------- autonomous On/Off control */
+bool onoff_get_one_device(void)
+{
+    return g_stub.one_device ? TRUE : FALSE;
+}
+
+bool app_edle_bind_tbl(void)
+{
+    return g_stub.bind_idle ? TRUE : FALSE;
+}
+
+aps_binding_entry_t *bindTblEntryGet(void)
+{
+    return bind_tbl;
+}
+
+void aps_group_list_get(u8 *counter, u16 *group_list)
+{
+    (void)group_list;
+    *counter = 0;
+}
+
+aps_group_tbl_ent_t *aps_group_search(u16 groupAddr, u8 endpoint)
+{
+    (void)groupAddr;
+    (void)endpoint;
+    return NULL;
+}
+
+static status_t record_onoff_cmd(u8 ep, u8 command)
+{
+    g_stub.n_onoff_cmd++;
+    g_stub.last_onoff_ep = ep;
+    g_stub.last_onoff_cmd = command;
+
+    return 0;   /* ZCL_STA_SUCCESS */
+}
+
+status_t zcl_onOff_on(u8 srcEp, epInfo_t *dst, u8 disableDefaultRsp, u8 seqNo)
+{
+    (void)dst;
+    (void)disableDefaultRsp;
+    (void)seqNo;
+
+    return record_onoff_cmd(srcEp, ZCL_CMD_ONOFF_ON);
+}
+
+status_t zcl_onOff_off(u8 srcEp, epInfo_t *dst, u8 disableDefaultRsp, u8 seqNo)
+{
+    (void)dst;
+    (void)disableDefaultRsp;
+    (void)seqNo;
+
+    return record_onoff_cmd(srcEp, ZCL_CMD_ONOFF_OFF);
+}
+
+status_t zcl_onOff_toggle(u8 srcEp, epInfo_t *dst, u8 disableDefaultRsp, u8 seqNo)
+{
+    (void)dst;
+    (void)disableDefaultRsp;
+    (void)seqNo;
+
+    return record_onoff_cmd(srcEp, ZCL_CMD_ONOFF_TOGGLE);
+}
+
+ev_timer_event_t *ev_timer_taskPost(ev_timer_callback_t func, void *arg, u32 t_ms)
+{
+    g_stub.n_timer_post++;
+
+    for (int i = 0; i < STUB_TIMER_POOL; i++) {
+        if (!timer_pool[i].used) {
+            timer_pool[i].used = 1;
+            timer_pool[i].cb = func;
+            timer_pool[i].data = arg;
+            timer_pool[i].timeout = t_ms;
+            return &timer_pool[i];
+        }
+    }
+
+    return NULL;
+}
+
+u8 ev_timer_taskCancel(ev_timer_event_t **evt)
+{
+    if (evt && *evt) {
+        (*evt)->used = 0;
+        *evt = NULL;
+        g_stub.n_timer_cancel++;
+    }
+
+    return 0;
 }

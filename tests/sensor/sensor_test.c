@@ -1,17 +1,20 @@
 /*
- * sensor_test.c - CHT8305 and measurement-failure tests.
+ * sensor_test.c - CHT8305 measurement validity and recovery tests.
  *
- * Two layers, one binary:
+ * Three layers, one binary:
  *   1. src/sensors/cht8305.c compiled unmodified, driven through its own
  *      read/write/delay callbacks, which the test implements.
  *   2. src/app_sensor.c compiled unmodified, linked with the same driver and
  *      the I2C stub in tests/mock/stub.c (a single CHT8305 at 0x40).
+ *   3. src/app_on_off.c compiled unmodified, linked with the APS/ZCL command
+ *      stub in tests/mock/stub.c, to check that no actuator command is derived
+ *      from an invalid measurement.
  *
  * Case order matters: `dev` in cht8305.c is a file static, so the "read before
  * init" case must run before any successful initialisation.
  *
  * Not simulated: the supply voltage, the I2C bus itself (clock stretching,
- * stuck lines, timing) and the ZCL/APS path that consumes the measurements.
+ * stuck lines, timing) and a real coordinator.
  */
 #include "stub.h"
 #include "result.h"
@@ -122,7 +125,7 @@ static void device_attach(cht8305_dev_t *dev)
 static void driver_cases(void)
 {
     cht8305_dev_t dev;
-    char detail[128];
+    char detail[160];
 
     /* Must be the first case: no device has been registered yet. */
     t_check("sensor/cht8305: readSensor before init is refused", T_EXPECT_PASS,
@@ -230,8 +233,8 @@ static void driver_cases(void)
     t_check("sensor/cht8305: a persistent read failure is reported", T_EXPECT_PASS,
             read_fail == CHT8305_ERR_COMM_FAIL, detail);
 
-    /* Known defect: the driver keeps the last good raw values on failure, so a
-     * caller that ignores the status reads back an obsolete measurement. */
+    /* Keeping the last raw values is acceptable: the status is the contract.
+     * app_sensor_measurement() decides what to do with a failed acquisition. */
     device_reset();
     device_attach(&dev);
     cht8305_init(&dev);
@@ -241,15 +244,22 @@ static void driver_cases(void)
     dev_model.read_fail_budget = 100;
     int failure = cht8305_readSensor();
     snprintf(detail, sizeof(detail),
-             "after a failed acquisition: status %d, raw 0x%04x/0x%04x",
+             "after a failed acquisition: status %d, raw 0x%04x/0x%04x kept",
              failure, dev.raw_temp, dev.raw_hum);
-    t_check("sensor/cht8305: a failed acquisition does not keep the old raw values",
-            T_EXPECT_XFAIL, dev.raw_temp != 0x2345 || dev.raw_hum != 0x3456, detail);
+    t_check("sensor/cht8305: a failed acquisition is reported and keeps the last raw values",
+            T_EXPECT_PASS, failure == CHT8305_ERR_COMM_FAIL &&
+            dev.raw_temp == 0x2345 && dev.raw_hum == 0x3456, detail);
 }
 
 /********************************************************************** */
-/* Layer 2: src/app_sensor.c on top of the I2C model                     */
+/* Layer 2: measurement validity in src/app_sensor.c                     */
 /********************************************************************** */
+
+/* Raw 0x8000 is 42.50 C / 50.00 % in the production conversion. */
+#define VALID_RAW_TEMP      0x8000
+#define VALID_RAW_HUM       0x8000
+#define VALID_TEMP          4250
+#define VALID_HUM           5000
 
 static void app_reset(void)
 {
@@ -258,125 +268,354 @@ static void app_reset(void)
     config.read_sensors_period = DEFAULT_READ_SENSORS_PERIOD;
 }
 
+/* Fail one whole acquisition: the driver retries reads three times. */
+static void fail_acquisition(void)
+{
+    g_stub.read_fail_budget = 3;
+    app_sensor_measurement();
+}
+
+static void invalidate(void)
+{
+    fail_acquisition();
+    fail_acquisition();
+    fail_acquisition();
+}
+
 static void app_cases(void)
 {
-    char detail[128];
+    char detail[192];
 
-    /* Successful acquisition: 0x8000 -> 42.50 C, 0x8000 -> 50.00 %, which is
-     * what 16500 * 0x8000 / 65535 - 4000 and 10000 * 0x8000 / 65535 give. */
+    /* Start-up: a successful init says nothing about the measurement. */
     app_reset();
     sensor_error_t init_status = app_sensor_init();
-    app_sensor_measurement();
-    snprintf(detail, sizeof(detail), "init %d, temperature %d, humidity %u",
-             init_status, g_stub.temp_published, g_stub.hum_published);
-    t_check("sensor/app: a successful acquisition publishes temperature and humidity",
-            T_EXPECT_PASS, init_status == SENSOR_OK && g_stub.temp_count == 1 &&
-            g_stub.hum_count == 1 && g_stub.temp_published == 4250 &&
-            g_stub.hum_published == 5000, detail);
+    snprintf(detail, sizeof(detail), "init %d, valid %d, attribute writes %d",
+             init_status, app_sensor_measurement_valid(), g_stub.n_setattr);
+    t_check("sensor/validity: a successful init does not establish a valid measurement",
+            T_EXPECT_PASS, init_status == SENSOR_OK && !app_sensor_measurement_valid() &&
+            g_stub.n_setattr == 0, detail);
 
-    /* Transient failure: the acquisition is lost, the next one publishes. */
+    /* First valid acquisition. */
     app_reset();
     app_sensor_init();
-    g_stub.read_fail_budget = 3;            /* all three driver attempts fail */
     app_sensor_measurement();
-    int published_during_failure = g_stub.temp_count + g_stub.hum_count;
-    g_stub.raw_temp = 0x4000;               /* 1.25 C */
+    snprintf(detail, sizeof(detail), "valid %d, temperature %d, humidity %u",
+             app_sensor_measurement_valid(), g_stub.temp_published, g_stub.hum_published);
+    t_check("sensor/validity: a successful acquisition is valid", T_EXPECT_PASS,
+            app_sensor_measurement_valid() && g_stub.temp_count == 1 &&
+            g_stub.hum_count == 1 && g_stub.temp_published == VALID_TEMP &&
+            g_stub.hum_published == VALID_HUM, detail);
+
+    /* One failed acquisition: still valid, nothing is republished. */
+    app_reset();
+    app_sensor_init();
     app_sensor_measurement();
-    snprintf(detail, sizeof(detail),
-             "during failure %d writes, after recovery %d with %d",
-             published_during_failure, g_stub.temp_count, g_stub.temp_published);
-    t_check("sensor/app: a failed acquisition publishes nothing", T_EXPECT_PASS,
-            published_during_failure == 0, detail);
-    t_check("sensor/app: acquisition recovers after a transient failure",
-            T_EXPECT_PASS, g_stub.temp_count == 1 && g_stub.temp_published == 125,
+    fail_acquisition();
+    snprintf(detail, sizeof(detail), "after one failure: valid %d, writes %d",
+             app_sensor_measurement_valid(), g_stub.temp_count);
+    t_check("sensor/validity: a single transient failure keeps the last valid measurement",
+            T_EXPECT_PASS, app_sensor_measurement_valid() &&
+            g_stub.temp_count == 1 && g_stub.hum_count == 1, detail);
+
+    /* Two failures are below SENSOR_FAILURE_LIMIT. */
+    app_reset();
+    app_sensor_init();
+    app_sensor_measurement();
+    fail_acquisition();
+    fail_acquisition();
+    snprintf(detail, sizeof(detail), "after two failures: valid %d, writes %d",
+             app_sensor_measurement_valid(), g_stub.temp_count);
+    t_check("sensor/validity: consecutive failures below the limit keep validity",
+            T_EXPECT_PASS, app_sensor_measurement_valid() && g_stub.temp_count == 1,
             detail);
 
-    /* Persistent failure: the previous measurement stays published. */
+    /* The third consecutive failure invalidates and publishes 0x8000/0xFFFF. */
     app_reset();
     app_sensor_init();
     app_sensor_measurement();
-    int16_t good_temp = g_stub.temp_published;
-    g_stub.read_fail_budget = 1000;
-    for (int i = 0; i < 20; i++) {
-        app_sensor_measurement();
-    }
+    invalidate();
     snprintf(detail, sizeof(detail),
-             "20 failed acquisitions, still published %d (last good value), writes %d",
-             g_stub.temp_published, g_stub.temp_count);
-    t_check("sensor/app: an obsolete measurement is not retained indefinitely",
-            T_EXPECT_XFAIL, g_stub.temp_published != good_temp || g_stub.temp_count > 1,
-            detail);
+             "after three failures: valid %d, temperature 0x%04x, humidity 0x%04x",
+             app_sensor_measurement_valid(), (u16)g_stub.temp_published,
+             g_stub.hum_published);
+    t_check("sensor/validity: the third consecutive failure invalidates the measurement",
+            T_EXPECT_PASS, !app_sensor_measurement_valid() && g_stub.temp_count == 2 &&
+            g_stub.temp_published == SENSOR_TEMPERATURE_INVALID &&
+            g_stub.hum_published == SENSOR_HUMIDITY_INVALID, detail);
 
-    /* No reinitialisation while the failure persists. */
-    app_reset();
-    app_sensor_init();
-    int scans_after_init = g_stub.n_scan;
-    g_stub.read_fail_budget = 1000;
-    for (int i = 0; i < 20; i++) {
-        app_sensor_measurement();
+    /* An invalid measurement must not be republished through a new offset. */
+    {
+        int writes_before = g_stub.temp_count;
+
+        config.temperature_offset = 100;
+        app_sensor_set_temperature();
+        config.humidity_offset = 100;
+        app_sensor_set_humidity();
+        snprintf(detail, sizeof(detail), "offset change while invalid: %d writes",
+                 g_stub.temp_count - writes_before);
+        t_check("sensor/validity: an offset change cannot republish obsolete values",
+                T_EXPECT_PASS, g_stub.temp_count == writes_before, detail);
     }
-    snprintf(detail, sizeof(detail), "address scans: %d after init, %d total",
-             scans_after_init, g_stub.n_scan);
-    t_check("sensor/app: persistent read failures reinitialise the sensor",
-            T_EXPECT_XFAIL, g_stub.n_scan > scans_after_init, detail);
 
-    /* Recovery after a persistent failure. */
+    /* A valid measurement is still republished when the offset changes. */
     app_reset();
     app_sensor_init();
-    g_stub.read_fail_budget = 1000;
+    app_sensor_measurement();
+    config.temperature_offset = 100;
+    app_sensor_set_temperature();
+    snprintf(detail, sizeof(detail), "offset +1.00 C applied to %d -> %d",
+             VALID_TEMP, g_stub.temp_published);
+    t_check("sensor/validity: an offset change updates a valid measurement",
+            T_EXPECT_PASS, g_stub.temp_count == 2 &&
+            g_stub.temp_published == VALID_TEMP + 100, detail);
+
+    /* Unchanged but valid: no invalidation and no loss of validity. */
+    app_reset();
+    app_sensor_init();
+    app_sensor_measurement();
+    app_sensor_measurement();
+    snprintf(detail, sizeof(detail), "two identical acquisitions: valid %d, temperature %d, writes %d",
+             app_sensor_measurement_valid(), g_stub.temp_published, g_stub.temp_count);
+    t_check("sensor/validity: repeated identical valid measurements stay valid",
+            T_EXPECT_PASS, app_sensor_measurement_valid() && g_stub.temp_count == 2 &&
+            g_stub.temp_published == VALID_TEMP, detail);
+
+    /* Nothing is published before the first successful acquisition. */
+    app_reset();
+    g_stub.present = 0;
+    sensor_error_t absent_init = app_sensor_init();
+    app_sensor_set_temperature();
+    app_sensor_set_humidity();
+    app_sensor_measurement();
+    snprintf(detail, sizeof(detail), "init %d, valid %d, writes %d",
+             absent_init, app_sensor_measurement_valid(), g_stub.n_setattr);
+    t_check("sensor/validity: nothing is published before the first valid acquisition",
+            T_EXPECT_PASS, absent_init != SENSOR_OK && !app_sensor_measurement_valid() &&
+            g_stub.n_setattr == 0, detail);
+
+    /* Failed reinitialisation: the device is gone, one attempt per acquisition. */
+    app_reset();
+    app_sensor_init();
+    app_sensor_measurement();
+    invalidate();
+    g_stub.present = 0;
+    int scans_before = g_stub.n_scan;
     for (int i = 0; i < 5; i++) {
         app_sensor_measurement();
     }
-    g_stub.read_fail_budget = 0;
-    g_stub.raw_temp = 0x6000;               /* 21.87 C */
-    g_stub.raw_hum = 0x6000;
-    app_sensor_measurement();
-    snprintf(detail, sizeof(detail), "temperature %d, humidity %u",
-             g_stub.temp_published, g_stub.hum_published);
-    t_check("sensor/app: acquisition recovers after a persistent failure",
-            T_EXPECT_PASS, g_stub.temp_count == 1 && g_stub.temp_published == 2187,
-            detail);
+    snprintf(detail, sizeof(detail),
+             "5 acquisitions: scans %d -> %d, valid %d, writes %d",
+             scans_before, g_stub.n_scan, app_sensor_measurement_valid(),
+             g_stub.temp_count);
+    t_check("sensor/recovery: a failed reinitialisation keeps the measurement invalid",
+            T_EXPECT_PASS, !app_sensor_measurement_valid() &&
+            g_stub.n_scan == scans_before + 5 * 12 && g_stub.temp_count == 2, detail);
 
-    /* Failed start-up: nothing is published, and set_* stay silent. */
+    /* Persistent communication failure: one bounded init attempt per
+     * acquisition, never a retry loop inside one acquisition. */
     app_reset();
-    g_stub.present = 0;
-    sensor_error_t failed_init = app_sensor_init();
-    app_sensor_set_temperature();
-    app_sensor_set_humidity();
-    snprintf(detail, sizeof(detail), "init status %d, attribute writes %d",
-             failed_init, g_stub.n_setattr);
-    t_check("sensor/app: no measurement is published before a successful init",
-            T_EXPECT_PASS, failed_init != SENSOR_OK && g_stub.n_setattr == 0, detail);
-
-    /* The same call retries the init until the device answers. */
-    int scans_before = g_stub.n_scan;
+    app_sensor_init();
     app_sensor_measurement();
-    int scans_retry = g_stub.n_scan;
-    g_stub.present = 1;
-    g_stub.raw_temp = 0x8000;
-    g_stub.raw_hum = 0x8000;
+    invalidate();
+    g_stub.read_fail_budget = 1000;
+    int scans_ok = g_stub.n_scan;
+    int writes_ok = g_stub.temp_count;
+    for (int i = 0; i < 10; i++) {
+        app_sensor_measurement();
+    }
+    snprintf(detail, sizeof(detail),
+             "10 acquisitions: %d init attempts, %d writes, valid %d",
+             g_stub.n_scan - scans_ok, g_stub.temp_count - writes_ok,
+             app_sensor_measurement_valid());
+    t_check("sensor/recovery: persistent failure retries once per acquisition",
+            T_EXPECT_PASS, g_stub.n_scan == scans_ok + 10 &&
+            g_stub.temp_count == writes_ok && !app_sensor_measurement_valid(), detail);
+
+    /* Recovery: the device answers again. */
+    app_reset();
+    app_sensor_init();
+    app_sensor_measurement();
+    invalidate();
+    g_stub.read_fail_budget = 0;
+    g_stub.raw_temp = VALID_RAW_TEMP;
+    g_stub.raw_hum = VALID_RAW_HUM;
     app_sensor_measurement();
     snprintf(detail, sizeof(detail),
-             "scans %d -> %d, published %d with temperature %d",
-             scans_before, scans_retry, g_stub.temp_count, g_stub.temp_published);
-    t_check("sensor/app: a failed init is retried on the next measurement",
-            T_EXPECT_PASS, scans_retry > scans_before && g_stub.temp_count == 1 &&
-            g_stub.temp_published == 4250, detail);
+             "after recovery: valid %d, temperature %d, humidity %u",
+             app_sensor_measurement_valid(), g_stub.temp_published, g_stub.hum_published);
+    t_check("sensor/recovery: a successful acquisition restores validity", T_EXPECT_PASS,
+            app_sensor_measurement_valid() && g_stub.temp_published == VALID_TEMP &&
+            g_stub.hum_published == VALID_HUM, detail);
+}
 
-    /* Documented, not testable here: everything below needs the stack. */
-    t_blocked("sensor/app: invalid or start-up measurements reaching the autonomous "
-              "On/Off logic",
-              "app_on_off.c reads the ZCL attributes and sends commands through "
-              "APS; needs stack mocks or a Zigbee2MQTT integration test");
-    t_blocked("sensor/app: CHT8305 supply below its 2.5 V minimum",
-              "no voltage gate exists in the acquisition path; needs bench "
-              "validation of the sensor, not a host test");
+/********************************************************************** */
+/* Layer 3: autonomous On/Off control must ignore invalid measurements   */
+/********************************************************************** */
+
+static void onoff_bind(u8 ep)
+{
+    aps_binding_entry_t *entry = bindTblEntryGet();
+
+    for (int i = 0; i < APS_BINDING_TABLE_NUM; i++) {
+        if (!entry[i].used) {
+            entry[i].used = 1;
+            entry[i].clusterId = ZCL_CLUSTER_GEN_ON_OFF;
+            entry[i].srcEp = ep;
+            entry[i].dstAddrMode = APS_SHORT_GROUPADDR_NOEP;
+            entry[i].groupAddr = 0x1234;
+            return;
+        }
+    }
+}
+
+static void onoff_reset(void)
+{
+    stub_reset();
+    repeat_timer_stop();                        /* clears sw_onoff and timers */
+    config.read_sensors_period = DEFAULT_READ_SENSORS_PERIOD;
+}
+
+static void onoff_cases(void)
+{
+    char detail[160];
+
+    /* Power-on state: temperature 0x8000, control enabled. */
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT1);
+    config.temperature_onoff = 1;
+    g_zcl_temperatureAttrs.temperature_onoff_high = 2500;
+    g_zcl_onOffSwitchCfgAttrs[0].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    proc_temp_hum_onoff();
+    snprintf(detail, sizeof(detail), "value 0x%04x, commands %d",
+             (u16)g_zcl_temperatureAttrs.value, g_stub.n_onoff_cmd);
+    t_check("sensor/onoff: the power-on invalid temperature commands nothing",
+            T_EXPECT_PASS, g_stub.n_onoff_cmd == 0, detail);
+
+    /* Same for humidity. */
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT2);
+    config.humidity_onoff = 1;
+    g_zcl_humidityAttrs.humidity_onoff_high = 6000;
+    g_zcl_onOffSwitchCfgAttrs[1].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    proc_temp_hum_onoff();
+    snprintf(detail, sizeof(detail), "value 0x%04x, commands %d",
+             g_zcl_humidityAttrs.value, g_stub.n_onoff_cmd);
+    t_check("sensor/onoff: an invalid humidity commands nothing", T_EXPECT_PASS,
+            g_stub.n_onoff_cmd == 0, detail);
+
+    /* Valid measurements keep the existing behaviour. */
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT1);
+    config.temperature_onoff = 1;
+    g_zcl_temperatureAttrs.value = 2000;        /* 20.00 C */
+    g_zcl_temperatureAttrs.temperature_onoff_high = 2500;
+    g_zcl_onOffSwitchCfgAttrs[0].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    proc_temp_hum_onoff();
+    snprintf(detail, sizeof(detail), "20.00 C: commands %d, last %d on ep %d",
+             g_stub.n_onoff_cmd, g_stub.last_onoff_cmd, g_stub.last_onoff_ep);
+    t_check("sensor/onoff: a valid temperature still commands", T_EXPECT_PASS,
+            g_stub.n_onoff_cmd == 1 && g_stub.last_onoff_cmd == ZCL_CMD_ONOFF_ON &&
+            g_stub.last_onoff_ep == APP_ENDPOINT1, detail);
+
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT2);
+    config.humidity_onoff = 1;
+    g_zcl_humidityAttrs.value = 5000;           /* 50.00 % */
+    g_zcl_humidityAttrs.humidity_onoff_high = 6000;
+    g_zcl_onOffSwitchCfgAttrs[1].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    proc_temp_hum_onoff();
+    snprintf(detail, sizeof(detail), "50.00 %%: commands %d, last %d on ep %d",
+             g_stub.n_onoff_cmd, g_stub.last_onoff_cmd, g_stub.last_onoff_ep);
+    t_check("sensor/onoff: a valid humidity still commands", T_EXPECT_PASS,
+            g_stub.n_onoff_cmd == 1 && g_stub.last_onoff_cmd == ZCL_CMD_ONOFF_ON &&
+            g_stub.last_onoff_ep == APP_ENDPOINT2, detail);
+
+    /* One device: an invalid temperature must not suppress humidity control. */
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT1);
+    onoff_bind(APP_ENDPOINT2);
+    g_stub.one_device = 1;
+    config.temperature_onoff = 1;
+    config.humidity_onoff = 1;
+    g_zcl_temperatureAttrs.value = SENSOR_TEMPERATURE_INVALID;
+    g_zcl_humidityAttrs.value = 5000;
+    g_zcl_humidityAttrs.humidity_onoff_high = 6000;
+    g_zcl_onOffSwitchCfgAttrs[1].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    proc_temp_hum_onoff();
+    snprintf(detail, sizeof(detail), "commands %d, last %d on ep %d",
+             g_stub.n_onoff_cmd, g_stub.last_onoff_cmd, g_stub.last_onoff_ep);
+    t_check("sensor/onoff: one device, invalid temperature, valid humidity",
+            T_EXPECT_PASS, g_stub.n_onoff_cmd == 1 &&
+            g_stub.last_onoff_cmd == ZCL_CMD_ONOFF_ON &&
+            g_stub.last_onoff_ep == APP_ENDPOINT2, detail);
+
+    /* One device, both invalid: no command at all. */
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT1);
+    onoff_bind(APP_ENDPOINT2);
+    g_stub.one_device = 1;
+    config.temperature_onoff = 1;
+    config.humidity_onoff = 1;
+    g_zcl_temperatureAttrs.value = SENSOR_TEMPERATURE_INVALID;
+    g_zcl_humidityAttrs.value = SENSOR_HUMIDITY_INVALID;
+    proc_temp_hum_onoff();
+    snprintf(detail, sizeof(detail), "commands %d", g_stub.n_onoff_cmd);
+    t_check("sensor/onoff: one device, both invalid, commands nothing", T_EXPECT_PASS,
+            g_stub.n_onoff_cmd == 0, detail);
+
+    /* The repeat command timer is stopped while the measurement is invalid. */
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT1);
+    config.temperature_onoff = 1;
+    config.repeat_cmd = 1;
+    g_zcl_temperatureAttrs.value = 2000;
+    g_zcl_temperatureAttrs.temperature_onoff_high = 2500;
+    g_zcl_onOffSwitchCfgAttrs[0].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    proc_temp_hum_onoff();
+    int posted = g_stub.n_timer_post;
+    int commands = g_stub.n_onoff_cmd;
+    int cancelled = g_stub.n_timer_cancel;
+    g_zcl_temperatureAttrs.value = SENSOR_TEMPERATURE_INVALID;
+    proc_temp_hum_onoff();
+    snprintf(detail, sizeof(detail),
+             "timer armed %d, cancelled %d -> %d, commands %d -> %d",
+             posted, cancelled, g_stub.n_timer_cancel, commands, g_stub.n_onoff_cmd);
+    t_check("sensor/onoff: invalidation stops the repeat command timer", T_EXPECT_PASS,
+            posted >= 1 && g_stub.n_timer_cancel == cancelled + 1 &&
+            g_stub.n_onoff_cmd == commands, detail);
+
+    /* Recovery: valid data commands again. */
+    onoff_reset();
+    onoff_bind(APP_ENDPOINT1);
+    config.temperature_onoff = 1;
+    g_zcl_temperatureAttrs.value = 2000;
+    g_zcl_temperatureAttrs.temperature_onoff_high = 2500;
+    g_zcl_onOffSwitchCfgAttrs[0].switchActions = ZCL_SWITCH_ACTION_ON_OFF;
+    proc_temp_hum_onoff();
+    g_zcl_temperatureAttrs.value = SENSOR_TEMPERATURE_INVALID;
+    proc_temp_hum_onoff();
+    int commands_while_invalid = g_stub.n_onoff_cmd;
+    g_zcl_temperatureAttrs.value = 3000;        /* above the high threshold */
+    proc_temp_hum_onoff();
+    snprintf(detail, sizeof(detail),
+             "after recovery: commands %d -> %d, last %d",
+             commands_while_invalid, g_stub.n_onoff_cmd, g_stub.last_onoff_cmd);
+    t_check("sensor/onoff: control resumes when the measurement is valid again",
+            T_EXPECT_PASS, g_stub.n_onoff_cmd == commands_while_invalid + 1 &&
+            g_stub.last_onoff_cmd == ZCL_CMD_ONOFF_OFF, detail);
+
+    t_blocked("sensor/supply: CHT8305 below its 2.5 V minimum",
+              "no voltage gate exists in the acquisition path; needs bench validation");
+    t_blocked("sensor/integration: how Zigbee2MQTT renders 0x8000/0xFFFF",
+              "requires a running coordinator; expected per ZCL is 'unknown', "
+              "not testable on the host");
 }
 
 int main(void)
 {
     driver_cases();
     app_cases();
+    onoff_cases();
 
     return t_finish("sensor");
 }

@@ -43,7 +43,9 @@ mkdir -p "$build" || exit 2
 # The production sources are compiled unmodified, so keep the warnings that
 # matter and silence the ones they legitimately produce.
 common="-std=c99 -O1 -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable"
-common="$common -Wno-unused-function -Wno-sign-compare"
+common="$common -Wno-unused-function -Wno-sign-compare -Wno-unused-but-set-variable"
+# src/app_on_off.c holds 32-bit task arguments in u32 through the SDK timers.
+common="$common -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast"
 
 zcl_reporting="$(native "$repo/src/zigbee/zcl/zcl_reporting.c")"
 
@@ -74,7 +76,7 @@ suite_sensor() {
 	"$cc" $common -Itests/mock -Itests/lib -Isrc/include -Isrc/sensors \
 		tests/sensor/sensor_test.c tests/mock/stub.c \
 		src/app_sensor.c src/sensors/cht8305.c src/zigbee/zcl/zcl_reporting.c \
-		tests/lib/result.c -o "$build/sensor" || return 2
+		src/app_on_off.c tests/lib/result.c -o "$build/sensor" || return 2
 	"$build/sensor"
 }
 
