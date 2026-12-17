@@ -4,16 +4,16 @@
 #include "app_main.h"
 
 
-// 2200..3100 mv - 0..100%
+// 2200..3100 mv - 0..100% (normalised voltage window, not state of charge)
 static uint8_t get_battery_level(uint16_t battery_mv) {
     /* Zigbee 0% - 0x0, 50% - 0x64, 100% - 0xc8 */
-    uint16_t battery_level = 0;
-    if (battery_mv > MIN_VBAT_MV) {
-        battery_level = (battery_mv - MIN_VBAT_MV) / ((MAX_VBAT_MV - MIN_VBAT_MV) / 0xC8);
-        if (battery_level > 0xC8)
-            battery_level = 0xC8;
-    }
-    return battery_level;
+    if (battery_mv <= MIN_VBAT_MV)
+        return 0;
+    if (battery_mv >= MAX_VBAT_MV)
+        return 0xC8;
+
+    return (uint8_t)(((uint32_t)(battery_mv - MIN_VBAT_MV) * 0xC8)
+                     / (MAX_VBAT_MV - MIN_VBAT_MV));
 }
 
 int32_t batteryCb(void *arg) {
