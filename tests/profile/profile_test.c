@@ -37,6 +37,9 @@ static double timer_due[MAXT];
 
 static long stat_sample_wakes;
 static long stat_timer_wakes;
+static long stat_slot_wakes;        /* reporting table timer callbacks */
+static long stat_min_expiries;      /* of those, armed for <= minInterval */
+static long stat_disp_wakes;        /* dispatcher (batching delay) callbacks */
 static long stat_acquisitions;
 static long stat_cmds;
 static long stat_failures;
@@ -198,6 +201,9 @@ static void setup(void)
     stat_acquisitions = 0;
     stat_sample_wakes = 0;
     stat_timer_wakes = 0;
+    stat_slot_wakes = 0;
+    stat_min_expiries = 0;
+    stat_disp_wakes = 0;
     stat_cmds = 0;
 
     now_ms = 0;
@@ -272,6 +278,24 @@ static void run(double t_end_ms, int mode, int fail_each)
             e->timeout = 0;
             stat_timer_wakes++;
 
+            /* Classify the callback: the dispatcher timer carries the batching
+             * delay for a command, while a reporting slot timer is either the
+             * minimum interval running out or the periodic deadline. The armed
+             * duration tells them apart; a retry wait is short too, so in the
+             * injection row it is counted with the minimum expiries. */
+            if (e == &reportingTimer) {
+                stat_disp_wakes++;
+            } else {
+                stat_slot_wakes++;
+
+                for (int i = 0; i < ZCL_REPORTING_TABLE_NUM; i++) {
+                    if ((e == &reportTimer[i].timer) &&
+                        (e->period <= (u32)reportingTab.reportCfgInfo[i].minInterval * 1000u)) {
+                        stat_min_expiries++;
+                    }
+                }
+            }
+
             s32 p = e->cb(e->data);
             if (p >= 0) {
                 ev_on_timer(e, p ? (u32)p : e->period);
@@ -311,10 +335,10 @@ static void measure(const char *name, int mode, int fail_each, s16 exc_t, s16 ex
         }
     }
 
-    printf("%-19s %5ld %6ld %6ld %6ld %5ld %6ld %6ld %5ld %5ld  %6.1f %7.1f\n",
+    printf("%-19s %5ld %6ld %6ld %6ld %6ld %6ld %5ld %6ld %6ld %5ld %5ld  %6.1f %7.1f\n",
            name,
            stat_acquisitions, stat_sample_wakes, stat_timer_wakes,
-           stat_sample_wakes + stat_timer_wakes,
+           stat_slot_wakes, stat_disp_wakes, stat_min_expiries,
            stat_cmds, n_t + n_h, n_t, n_h,
            stat_failures,
            min_t > 1e8 ? 0.0 : min_t, max_t);
@@ -347,10 +371,10 @@ int main(int argc, char **argv)
     if (!rec) return 2;
 
     printf("\n%s\n", label);
-    printf("%-19s %5s %6s %6s %6s %5s %6s %6s %5s %5s  %6s %7s\n",
-           "input", "acq", "sWake", "tWake", "wake", "cmds", "recs",
+    printf("%-19s %5s %6s %6s %6s %6s %6s %5s %6s %6s %5s %5s  %6s %7s\n",
+           "input", "acq", "sWake", "tWake", "slot", "disp", "minE", "cmds", "recs",
            "temp", "hum", "fail", "gapmin", "gapmax");
-    printf("-----------------------------------------------------------------------------------------------------\n");
+    printf("--------------------------------------------------------------------------------------------------------------\n");
 
     measure("constant",        S_CONST,     0, 2150, 4500);
     measure("ramp slow",       S_RAMP_SLOW, 0, 2150, 4500);

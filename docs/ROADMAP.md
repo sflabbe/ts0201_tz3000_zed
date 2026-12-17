@@ -17,11 +17,11 @@ normal place in the sequence, and F04 continues into F04.1.
 | F01 | Regression test infrastructure | **Done** | Host-side tests for pure logic, golden-image comparison, CI entry point that builds board 0x15 and checks hashes. Requires the toolchain decision from F00 first. |
 | F02 | I2C recovery and measurement validity | **Done** | Bus recovery (clock stretching, stuck SDA), timeout handling, rejecting physically impossible measurements at the driver boundary. |
 | F03 | Voltage safety | **Implementation accepted — hardware validation pending** | Battery/voltage measurement validity: ADC reference handling, plausibility gating, low-voltage behavior. |
-| F04 | Reporting correctness | **F04.1 implemented — review pending** | Zigbee attribute/reporting conformance: min/max intervals, reportable change, configurable-report handling, no duplicate or stale reports. |
+| F04 | Reporting correctness | **F04.2 implemented — review pending** | Zigbee attribute/reporting conformance: min/max intervals, reportable change, configurable-report handling, no duplicate or stale reports. |
 | F05 | Independent acquisition | Not started | Decouple measurement cadence from reporting cadence; sampling schedule independent of network activity. |
-| F06 | Battery estimation | **Implementation accepted** | Model-based battery percentage instead of linear mapping; document the curve and its assumptions. |
+| F06 | Battery estimation | **Implementation accepted** | Arithmetic correction of the battery percentage mapping: exact scaling of the declared voltage window, saturation, and the curve with its assumptions documented. Chemistry-specific estimation is deferred and is not part of this phase. |
 | F07 | Measurement diagnostics | Not started | Counters/hooks for measurement errors, I2C failures, resets; observable without a UART build. |
-| F08 | Hardware validation and OTA | Not started | Bench validation against physical sensors, power measurements, OTA round-trip on real hardware, release packaging. |
+| F08 | Hardware validation and OTA | Not started | Bench validation against physical sensors, power measurements, OTA round-trip on real hardware, release packaging. Includes the reporting-threshold evaluation handed over by F04 (`docs/REPORTING.md` section 10, row 8): whether the deployed reportable change should stay, decided from the real noise floor and airtime cost. |
 
 ## F00 - what was delivered
 
@@ -227,6 +227,46 @@ pushed.
   is specified in `docs/REPORTING.md` section 10.
 - Not started: F05, F07, F08.
 
+## F04.2 - what was delivered
+
+Final reporting correction. Small on purpose: three behavioural decisions and one
+added test group, no architectural change.
+
+- **Reconfiguration restarts the intervals.** `zcl_reportCfgInfoEntryUpdate()` and
+  `zcl_reportCfgInfoEntryRst()` now discard the pending wait instead of crediting
+  its elapsed time to the new intervals, so a new `minInterval` counts in full.
+  `prevData` survives a reconfiguration; `retrySec`/`retryLevel` do not.
+  `docs/REPORTING.md` section 8.1, with the measured counterfactual: the same
+  scenario reports at 141.1 s with crediting and 190.1 s without.
+- **The cancellation window is documented, not fixed.** Deadline servicing is
+  deferred by the inherited 100 ms batching delay, so an excursion that reverts
+  inside it is dropped. It is not categorically unreachable: expiry of the
+  minimum interval schedules the dispatcher independently of acquisition, which
+  is why 144 of 145 profiled excursions survive. Deferred until hardware evidence
+  shows a practical problem (`docs/REPORTING.md` section 8.2).
+- **Restoration reconciles runtime state.** The counters v1.0.10 persisted resume
+  (maxIntCnt 200 gives a report at 200.1 s, not 300.1 s); the timer slots are
+  stopped and their retry state cleared, so nothing from the previous life
+  outlives the restored table. 14 bytes of flash, no RAM
+  (`docs/REPORTING.md` section 8.3).
+- New regression cases: reconfiguration restart, restored v1.0.10 table with
+  retry verification, and humidity invalidation/recovery on the deployed uint16
+  attribute using `0xFFFF`. Binding behaviour is unchanged and its cases still
+  pass. Reporting suite 32 pass + 1 blocked; all suites 238 pass, 7 blocked.
+- Constant-input timer events explained by measurement rather than arithmetic: the
+  profile now prints `slot`, `disp` and `minE` per row, and the +576 wake events
+  are exactly the minimum-interval expiries, one per periodic report per
+  attribute. The dispatcher count is unchanged. Timer callbacks, event-loop
+  iterations and physical MCU wake-ups are distinguished, and no wake-up or energy
+  claim is made (`docs/REPORTING.md` section 9.5).
+- Target build: text 155,016 -> 155,048 (+32), data and bss unchanged, bin
+  155,844 -> 155,876 (+32). `--verify` passes.
+- The deployed reporting configuration is **unchanged**. Whether the reportable
+  change should be raised is handed to F08 as a bench measurement, because the
+  threshold sits at or below the sensor noise floor and that is a deployment
+  decision, not a reporting defect.
+- Not started: F05, F07, F08. Nothing flashed, staged, committed or pushed.
+
 ## F06 - what was delivered
 
 - F06.1 accepted on the independent regression result: 233 cases, 216 pass, 10
@@ -237,9 +277,9 @@ pushed.
   divisor, replacing `(mv - 2200) / ((3100 - 2200) / 0xC8)` and its 4 mV step.
   Cost: 16 bytes of flash, no new arithmetic helper, no change to `batteryCb()`,
   the ADC path, the sampling cadence or the reporting configuration.
-- The original scope stands as written and is **fully delivered**:
-  "model-based battery percentage instead of linear mapping; document the curve
-  and its assumptions". The mapping is stated with its anchors, resolution,
+- The original scope is the **arithmetic correction**, and it is delivered: the
+  truncated linear mapping is replaced and the curve with its assumptions is
+  documented. The mapping is stated with its anchors, resolution,
   quantisation and saturation (`docs/BATTERY_ESTIMATION.md` sections 1, 6.1 and
   9) and its assumptions are explicit - a normalised voltage window, not a state
   of charge. **Chemistry-specific estimation is deferred**: it is an extension

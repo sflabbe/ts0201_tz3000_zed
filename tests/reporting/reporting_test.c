@@ -136,9 +136,23 @@ bool zb_isDeviceJoinedNwk(void)
     return TRUE;
 }
 
+/* Restoration of the table v1.0.10 persisted. When restore_ok is set, an image
+ * left by the previous run is copied in, counters included, which is what
+ * zcl_reportingTabInit() sees at boot. */
+static reportCfgInfo_t restore_entry[ZCL_REPORTING_TABLE_NUM];
+static int restore_ok;
+static int restore_num;
+
 int zcl_reportingTab_restore(void)
 {
-    return 1;
+    if (!restore_ok) {
+        return 1;                   /* NV_FAIL: nothing persisted */
+    }
+
+    memcpy(&reportingTab.reportCfgInfo, restore_entry, sizeof(restore_entry));
+    reportingTab.reportNum = (u8)restore_num;
+
+    return NV_SUCC;
 }
 
 int zcl_reportingTab_save(void)
@@ -238,7 +252,7 @@ static s16 value_at_wake(void)
     }
 }
 
-static void add_attr(u8 ep, u16 cluster, u16 attr, s16 value)
+static void add_attr_type(u8 ep, u16 cluster, u16 attr, s16 value, u8 type)
 {
     int i = attr_num++;
 
@@ -248,26 +262,39 @@ static void add_attr(u8 ep, u16 cluster, u16 attr, s16 value)
     attr_tab[i].value = value;
 
     attr_info[i].id = attr;
-    attr_info[i].type = ZCL_DATA_TYPE_INT16;
+    attr_info[i].type = type;
     attr_info[i].access = 0;
     attr_info[i].data = (u8 *)&attr_tab[i].value;
 }
 
-static void add_reporting_entry(int slot, u8 ep, u16 cluster, u16 attr,
-                                u16 min_interval, u16 max_interval, u16 change)
+static void add_attr(u8 ep, u16 cluster, u16 attr, s16 value)
+{
+    add_attr_type(ep, cluster, attr, value, ZCL_DATA_TYPE_INT16);
+}
+
+static void add_reporting_entry_type(int slot, u8 ep, u16 cluster, u16 attr,
+                                     u16 min_interval, u16 max_interval, u16 change,
+                                     u8 data_type)
 {
     zclCfgReportRec_t rec;
     reportCfgInfo_t *pEntry = &reportingTab.reportCfgInfo[slot];
 
     memset(&rec, 0, sizeof(rec));
     rec.attrID = attr;
-    rec.dataType = ZCL_DATA_TYPE_INT16;
+    rec.dataType = data_type;
     rec.minReportInt = min_interval;
     rec.maxReportInt = max_interval;
     rec.reportableChange[0] = (u8)(change & 0xFF);
     rec.reportableChange[1] = (u8)(change >> 8);
 
     zcl_reportCfgInfoEntryUpdate(pEntry, ep, 0x0104, cluster, &rec);
+}
+
+static void add_reporting_entry(int slot, u8 ep, u16 cluster, u16 attr,
+                                u16 min_interval, u16 max_interval, u16 change)
+{
+    add_reporting_entry_type(slot, ep, cluster, attr, min_interval, max_interval,
+                             change, ZCL_DATA_TYPE_INT16);
 }
 
 /* One reporting attribute (0x0402/0x0000) unless the case adds more. */
@@ -288,6 +315,8 @@ static void scenario_start(u16 min_interval, u16 max_interval, u16 change,
     sample_next_ms = 0;
     sample_period_ms = t_sample;
     sample_count = 0;
+    restore_ok = 0;
+    restore_num = 0;
 
     memset(&scen, 0, sizeof(scen));
     scen.mode = mode;
@@ -916,6 +945,35 @@ static void case_reconfigure_pending(void)
             T_EXPECT_PASS, ok, d);
 }
 
+/* A configuration change restarts both intervals: the wait that was pending is
+ * discarded, not credited to the new minimum. Reported here: last report at
+ * 10.1 s, minInterval raised to 120 s at 70 s, so the next report is at
+ * 70 + 120 + 0.1 s and not at 70 + (120 - 59) + 0.1 s, which is what crediting
+ * the elapsed wait would give. The value changes at 80 s, inside the new
+ * minimum, so the report is driven by the deadline rather than by the change. */
+static void case_reconfigure_restarts_intervals(void)
+{
+    char d[192];
+
+    scenario_start(10, 300, 10, 10000, 2000, V_STEP);
+    scen.v1 = 2100;
+    scen.t_step = 80000;
+
+    pump(70000);                /* reconfigure at 70 s, after the 10.1 s report */
+    add_reporting_entry(0, 1, ZCL_CLUSTER_MS_TEMPERATURE_MEASUREMENT,
+                        ZCL_TEMPERATURE_MEASUREMENT_ATTRID_MEASUREDVALUE, 120, 300, 10);
+    report_handler();           /* next app_task() pass, as in production */
+    pump(250 * 1000);
+    fmt_times(d, sizeof(d));
+
+    int ok = (send_num == 2) &&
+             (time_s(0) > 10.0 && time_s(0) < 10.3) &&
+             (time_s(1) > 190.0 && time_s(1) < 190.3) &&
+             (send_log[1].value[0] == 2100);
+    t_check("reporting/reconfigure at 70 s, min 120 s: next report at 190.1 s",
+            T_EXPECT_PASS, ok, d);
+}
+
 /* Removing an entry must cancel its timer and stop its reports. */
 static void case_entry_removed(void)
 {
@@ -999,6 +1057,96 @@ static void case_invalid_value_transitions(void)
             T_EXPECT_PASS, saw_invalid && saw_recovery, d);
 }
 
+/* v1.0.10 persisted the counters with the configuration, so an entry restored
+ * mid-cycle resumes from them instead of starting a fresh interval: with
+ * maxIntCnt = 200 at boot the first periodic report is due at 200.1 s, not at
+ * 300.1 s. Restoration is also the only point where the runtime slots are
+ * re-established, so a backoff left in a slot by the previous life must not
+ * survive it. */
+static void case_restore_v1010(void)
+{
+    char d[192];
+    reportCfgInfo_t *pEntry = &reportingTab.reportCfgInfo[0];
+
+    scenario_start(30, 300, 10, 9500, 2000, V_CONST);
+
+    /* The image v1.0.10 would have left: same entry, counters mid-cycle. */
+    memset(restore_entry, 0, sizeof(restore_entry));
+    memcpy(&restore_entry[0], pEntry, sizeof(reportCfgInfo_t));
+    restore_entry[0].minIntCnt = 20;
+    restore_entry[0].maxIntCnt = 200;
+    restore_entry[0].prevData[0] = (u8)(2000 & 0xFF);
+    restore_entry[0].prevData[1] = (u8)((2000 >> 8) & 0xFF);
+    restore_num = 1;
+    restore_ok = 1;
+
+    reportTimer[0].retrySec = 60;      /* runtime state a reused slot could hold */
+    reportTimer[0].retryLevel = 60;
+
+    zcl_reportingTabInit();            /* boot-time restore */
+
+    unsigned retry = reportTimer[0].retrySec;
+    unsigned level = reportTimer[0].retryLevel;
+    unsigned max_cnt = pEntry->maxIntCnt;
+
+    report_handler();
+    pump(300 * 1000);
+    fmt_times(d, sizeof(d));
+
+    int ok = (reportingTab.reportNum == 1) &&
+             (retry == 0) && (level == 0) &&      /* no backoff carried over */
+             (max_cnt == 200) &&                  /* counters restored, not reloaded */
+             (send_num == 1) &&
+             (time_s(0) > 200.0 && time_s(0) < 200.3);
+
+    snprintf(d, sizeof(d), "sends %d at %.1f, retry %u/%u, maxIntCnt %u",
+             send_num, send_num ? time_s(0) : 0.0, retry, level, max_cnt);
+    t_check("reporting/restored v1.0.10 table: counters resume, retry state cleared",
+            T_EXPECT_PASS, ok, d);
+}
+
+/* Humidity invalidation and recovery, on the deployed attribute: uint16
+ * 0xFFFF is the ZCL invalid value, and both the invalidation and the return to
+ * a real measurement must reach the coordinator. */
+static void case_humidity_invalid(void)
+{
+    char d[192];
+
+    scenario_start(30, 300, 100, 9500, 0, V_CONST);
+
+    /* Replace the temperature attribute with the humidity one. */
+    attr_num = 0;
+    add_attr_type(1, ZCL_CLUSTER_MS_RELATIVE_HUMIDITY,
+                  ZCL_RELATIVE_HUMIDITY_MEASUREMENT_ATTRID_MEASUREDVALUE,
+                  4500, ZCL_DATA_TYPE_UINT16);
+    attr_tab[0].value = 4500;
+    zcl_reportCfgInfoEntryClear(&reportingTab.reportCfgInfo[0]);
+    add_reporting_entry_type(0, 1, ZCL_CLUSTER_MS_RELATIVE_HUMIDITY,
+                             ZCL_RELATIVE_HUMIDITY_MEASUREMENT_ATTRID_MEASUREDVALUE,
+                             30, 300, 100, ZCL_DATA_TYPE_UINT16);
+
+    scen.mode = V_STEP;
+    scen.v0 = 4500;
+    scen.v1 = (s16)0xFFFF;
+    scen.t_step = 45000;
+    scen.t_back = 205000;
+
+    report_handler();
+    pump(500 * 1000);
+    fmt_times(d, sizeof(d));
+
+    int saw_invalid = 0, saw_recovery = 0;
+    for (int i = 0; i < send_num; i++) {
+        if ((u16)send_log[i].value[0] == 0xFFFFu) {
+            saw_invalid = 1;
+        } else if (saw_invalid && send_log[i].value[0] == 4500) {
+            saw_recovery = 1;
+        }
+    }
+    t_check("reporting/invalid humidity 0xFFFF: invalidation and recovery reported",
+            T_EXPECT_PASS, saw_invalid && saw_recovery, d);
+}
+
 int main(void)
 {
     case_constant();
@@ -1026,10 +1174,13 @@ int main(void)
     case_no_binding();
     case_rebind_accounts_elapsed();
     case_reconfigure_pending();
+    case_reconfigure_restarts_intervals();
     case_entry_removed();
     case_entry_reuse();
+    case_restore_v1010();
     case_long_interval_survives_wrap();
     case_invalid_value_transitions();
+    case_humidity_invalid();
 
     /* Documented, not classified: the parser normalises this pair before the
      * table is written, so the table-level behaviour is not the deployed one. */

@@ -42,8 +42,12 @@ Nothing under `src/` was modified. Sources are read only.
 `profile` is a measurement, not a gate. It runs a 24 h simulation of the deployed
 configuration (temperature 10/300/5, humidity 30/300/100, acquisition 9.5 s) over
 seven input traces plus one with injected submission failures, and prints
-acquisitions, sample wakes, timer wakes, total wakes, commands, records, failures
-and the temperature spacing. `run.sh` builds the same driver twice - once against
+acquisitions, sample wakes, timer wakes, the timer callbacks split into `slot`
+(reporting table) and `disp` (dispatcher batching delay), `minE` (slot callbacks
+armed for no longer than `minInterval`), commands, records, failures and the
+temperature spacing. The split is what attributes the constant-input wake count:
+`tWake = slot + disp`, and the increase over the baseline is entirely `slot`
+minimum-interval expiries (`docs/REPORTING.md` section 9.5). `run.sh` builds the same driver twice - once against
 `src/` and once against the frozen baseline - and prints both tables, so "before"
 and "after" are produced by the same code path on identical input. Do not edit the
 baseline file to track changes in `src/`; it is the reference side of the
@@ -127,6 +131,14 @@ the SDK and vendor documentation before being classified:
   repeats the last value" is only true below the maximum interval, because the
   periodic report repeats it by design (`no change-driven repeat`). Both are
   justified in `docs/REPORTING.md` section 9.
+- F04.2 added three cases and changed no expectation: reconfiguration restarts
+  the intervals (`reconfigure at 70 s, min 120 s: next report at 190.1 s`), a
+  restored v1.0.10 table resumes its persisted counters and clears the runtime
+  retry state (`restored v1.0.10 table`), and humidity invalidation and recovery
+  on the deployed uint16 attribute (`invalid humidity 0xFFFF`). The restoration
+  case drives `zcl_reportingTabInit()` through a stub that returns a saved image;
+  `restore_ok` is reset by every scenario so the image cannot leak between cases.
+  Reporting is now 32 pass + 1 blocked.
 
 ## Measurement validity (F02)
 

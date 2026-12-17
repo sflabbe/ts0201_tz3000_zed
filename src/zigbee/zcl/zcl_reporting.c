@@ -391,6 +391,15 @@ _CODE_ZCL_ void zcl_reportingTabInit(void)
 
             zcl_reportCfgInfoEntryClear(pEntry);
         }
+    } else {
+        /* The restored countdowns resume, but nothing of the schedule that was
+         * running before does: no wait is carried over, and no retry backoff
+         * from the previous life outlives the table it belonged to. */
+        for (u8 i = 0; i < ZCL_REPORTING_TABLE_NUM; i++) {
+            reportAttrTimerStop(&reportTimer[i]);
+            reportTimer[i].retrySec = 0;
+            reportTimer[i].retryLevel = 0;
+        }
     }
 }
 
@@ -482,9 +491,10 @@ _CODE_ZCL_ void zcl_reportCfgInfoEntryRst(reportCfgInfo_t *pEntry)
         reportEntryCountdownsReload(pEntry);
         memset(pEntry->reportableChange, 0, REPORTABLE_CHANGE_MAX_ANALOG_SIZE);
 
+        /* A default reset is a configuration change too, so the intervals
+         * restart and the discarded wait is not credited to them. */
         zcl_reportTimerEvt_t *pTimerEvt = reportTimerSlotOf(pEntry);
         if (pTimerEvt) {
-            reportTimerAccount(pTimerEvt);
             reportAttrTimerStop(pTimerEvt);
             pTimerEvt->retrySec = 0;
             pTimerEvt->retryLevel = 0;
@@ -546,12 +556,14 @@ _CODE_ZCL_ void zcl_reportCfgInfoEntryUpdate(reportCfgInfo_t *pEntry, u8 endPoin
         }
     }
 
-    /* The slot's timer holds the previous intervals and phase. Account the time
-     * already spent, then drop it; the next report_handler() pass arms it again
-     * from the new configuration. */
+    /* A configuration change restarts the reporting intervals, so the pending
+     * wait is discarded without crediting the time it had already run: the new
+     * minInterval and maxInterval count in full from here. prevData is left
+     * alone - the last reported value describes the attribute, not the
+     * configuration - while the retry state belongs to the discarded schedule
+     * and goes. The next report_handler() pass arms the slot again. */
     zcl_reportTimerEvt_t *pTimerEvt = reportTimerSlotOf(pEntry);
     if (pTimerEvt) {
-        reportTimerAccount(pTimerEvt);
         reportAttrTimerStop(pTimerEvt);
         pTimerEvt->retrySec = 0;
         pTimerEvt->retryLevel = 0;

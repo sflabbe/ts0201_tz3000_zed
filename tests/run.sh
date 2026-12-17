@@ -95,7 +95,7 @@ suite_profile() {
 		"$profile_src" -o "$build/profile" || return 2
 
 	"$build/profile_baseline" "F04.0 baseline (before)" || return 2
-	"$build/profile" "F04.1 production (after)" || return 2
+	"$build/profile" "production (F04.1 / F04.2)" || return 2
 	return 0
 }
 

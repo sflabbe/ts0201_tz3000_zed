@@ -662,7 +662,7 @@ architecture and the Telink SDK are untouched.
 | periodic reports with unchanged values | `maxIntCnt == 0` makes the slot due regardless of the value |
 | minimum enforced when `maxInterval` is 0 | the old early-report bypass is gone; `maxIntCnt` is `0xFFFF` ("never") and `minIntCnt` still gates |
 | disabled reporting and default reset | `maxInterval == 0xFFFF` is excluded from servicing; `zcl_reportCfgInfoEntryRst()` reloads the defaults and cancels the slot |
-| reconciliation after reconfigure/remove/reuse | `zcl_reportCfgInfoEntryUpdate()`, `...Clear()` and `...Rst()` account, stop and reset the slot; the next `report_handler()` pass re-arms |
+| reconciliation after reconfigure/remove/reuse | `zcl_reportCfgInfoEntryUpdate()` and `...Rst()` stop the slot and clear its retry state, but do **not** credit the discarded wait (F04.2, section 12.1); `...Clear()` stops it too, and the next `report_handler()` pass re-arms from the configuration |
 
 **The elapsed-time source.** Not `clock_time()`. After deep sleep that counter
 resumes where it stopped, so a difference across a sleep is not elapsed time.
@@ -709,11 +709,98 @@ status of `zcl_sendReportAttrsCmd()` is consulted, reports still set the Disable
 Default Response bit, and no ZCL-level or APS-level delivery confirmation is
 inferred.
 
-## 9. F04.1 measurements and expectation changes
+### 8.1 Reconfiguration restarts the reporting intervals (F04.2)
+
+A Configure Reporting command, and a default reset, adopt the policy that the
+intervals restart: the new `minInterval` and `maxInterval` count in full from the
+moment the new configuration is applied, and the wait that was pending is
+discarded without crediting the time it had already run.
+
+The alternative - crediting the elapsed wait to the new intervals - was what the
+F04.1 code did, and it is wrong for a longer minimum. Section 2.5.7.2 makes the
+configuration effective on receipt and says nothing about a partially elapsed
+interval transferring to the new configuration. Crediting turns a new 120 s
+minimum into a report 71 s later, i.e. **inside the minimum the coordinator just
+asked for**. Restarting cannot violate the new minimum, so it is the only
+reading that is safe in both directions. Measured, not assumed: the same
+scenario reports at **141.1 s** with crediting and at **190.1 s** with the
+restarted interval.
+
+Two things deliberately survive a reconfiguration:
+
+- `prevData`. The last reported value describes the attribute, not the schedule.
+  Resetting it would make the next dispatch send a value the coordinator already
+  holds.
+- Nothing else. `retrySec` and `retryLevel` belong to the discarded schedule and
+  are cleared, so a backoff accumulated under the old configuration cannot delay
+  a report under the new one.
+
+`zcl_reportCfgInfoEntryRst()` follows the same policy, for the same reason.
+
+Regression: `reporting/reconfigure at 70 s, min 120 s: next report at 190.1 s`
+(`tests/reporting/reporting_test.c`). Configuration is 10 s / 300 s; the first
+submission lands at 10.1 s; `minInterval` is raised to 120 s at 70 s; the value
+changes at 80 s, inside the new minimum; the next submission is at 190.1 s. The
+existing `reporting/reconfigure while pending: new minInterval governs` (60.1 s)
+still passes.
+
+### 8.2 The cancellation window (documented, not changed)
+
+Two facts, both inherited from the pre-F04.1 design and neither corrected here:
+
+1. **Deadline servicing is deferred by the batching delay.**
+   `reportingTimerStart()` arms a one-shot 100 ms timer, so attributes that fall
+   due together share one command. A deadline at `T` is therefore submitted at
+   `T + 0.1 s`. The measured spacing is 300.1 s per cycle, which accumulates to
+   about 28.8 s per attribute over a day. ZCL sets no tolerance on the maximum
+   interval either way, and removing the batching would send one command per
+   attribute instead of one per cluster.
+2. **An excursion that reverts inside that window is not delivered.** The
+   dispatcher re-reads the attribute at submission time (section 8), so a value
+   that is already back at the last reported value when the command is built
+   cannot be justified and is dropped. That window is ~100 ms wide.
+
+This is **not** a statement that such a transient is unreachable. Expiry of the
+minimum interval schedules the dispatcher by timer, independently of the
+acquisition grid, so a value still present at the deadline is transmitted even if
+no acquisition happens at that instant - which is why 144 of the 145 excursions
+in the profile survive. Only an excursion that reverts within the batching delay
+of the deadline is lost, and ZCL permits that: a transient need not be preserved
+(section 1.7).
+
+No code change is made for either point. The cancellation window is deferred
+until hardware evidence establishes a practical problem; the cost of closing it
+is a second attribute read plus a dispatch that may still race the revert.
+
+### 8.3 Restoration of a persisted table (F04.2)
+
+v1.0.10 persists `reportingTab` - `reportNum` and each entry, `minIntCnt`,
+`maxIntCnt` and `prevData` included. `reportTimer[]` is runtime only, so
+restoration is the single point where a persisted table meets runtime state that
+may once have referred to another one.
+
+- The persisted counters **resume**. Measured: an entry restored with
+  `maxIntCnt = 200` reports at 200.1 s, not at 300.1 s, which is what reloading
+  the configured intervals would have produced.
+- `prevData` is preserved, so a value unchanged across the restart is not
+  re-reported as a change.
+- The runtime slots are reconciled in `zcl_reportingTabInit()`: any timer is
+  stopped and `retrySec` / `retryLevel` are cleared, so no pending wait and no
+  retry backoff from the previous life outlives the table it belonged to. This
+  is defence in depth (at boot the slots are `.bss` and already zero) and costs
+  14 bytes of flash, no RAM.
+
+Regression: `reporting/restored v1.0.10 table: counters resume, retry state
+cleared`, which also exercises the humidity path of section 9.5.
+
+
+## 9. Measurements and expectation changes
+
+Sections 9.1 to 9.4 are the F04.1 state; section 9.5 records what F04.2 changed
 
 ### 9.1 Host suite
 
-| Suite | Before | After |
+| Suite | F04.0 | F04.1 |
 |---|---|---|
 | reporting | 10 pass, 10 xfail, 1 blocked | **29 pass, 0 xfail, 1 blocked** |
 | acquisition | 17 pass | 17 pass |
@@ -742,7 +829,7 @@ No assertion was weakened. Two expectations were reworded, with reasons:
 TC32 1.3, board `0x15`, release date `2026-07-11`, compared against a
 like-for-like build of the same tree with only `zcl_reporting.c` reverted:
 
-| Metric | Before | After | Delta |
+| Metric | F04.0 | F04.1 | Delta |
 |---|---|---|---|
 | ELF text | 154,600 | 155,016 | **+416** |
 | ELF data | 812 | 812 | 0 |
@@ -829,6 +916,65 @@ What the numbers establish, and what they do not:
   together into one command. Keeping the batching costs that offset; dropping it
   would send one command per attribute.
 
+### 9.5 After F04.2
+
+| Check | F04.1 | F04.2 |
+|---|---|---|
+| reporting suite | 29 pass, 1 blocked (30) | **32 pass, 1 blocked (33)** |
+| all suites | 235 pass, 7 blocked (242) | **238 pass, 7 blocked (245)** |
+| ELF text | 155,016 | **155,048** (+32) |
+| ELF data / bss | 812 / 13,236 | 812 / **13,236** (0) |
+| `_last_version.bin` | 155,844 | **155,876** (+32) |
+
+Three cases were added, none weakened: the reconfiguration restart (8.1), the
+restored v1.0.10 table with its retry state (8.3), and a humidity invalidation
+and recovery on the deployed uint16 attribute (`0xFFFF` then back to 4500,
+reported at 30.1 s and 60.2 s and 209.1 s). The 24 h profile is unchanged by
+F04.2 - no configuration is changed while it runs - so the table in section 9.3
+still stands.
+
+The profile driver now classifies its timer callbacks, which is what settles the
+constant-input wake count. Columns: `slot` reporting-slot timer callbacks,
+`disp` dispatcher callbacks (the batching delay), `minE` slot callbacks that were
+armed for no longer than the entry's `minInterval`.
+
+| constant input | `tWake` | `slot` | `disp` | `minE` |
+|---|---|---|---|---|
+| F04.0 baseline | 1,152 | 576 | 576 | 2 |
+| F04.1 / F04.2 | **1,728** | **1,152** | 576 | **578** |
+
+`tWake = slot + disp` in both builds. The increase is **+576 slot callbacks and
+nothing else**: the dispatcher count is identical (one per command). `minE` goes
+2 -> 578, and the 576 new ones are exactly the minimum-interval expiries, one per
+periodic report per attribute (2 attributes x 288 reports). The two that were
+already there are the initial arms at `t = 0`, which is why the floor is 2 and not
+0. So the hypothesis holds on measurement, not on arithmetic.
+
+Why they exist: after a submission the slot is re-armed at the **earliest**
+pending event, which is the minimum interval, because that is the instant a
+change becomes eligible. The baseline instead armed one timer at the maximum
+deadline and re-evaluated only on an acquisition wake. The corrected build
+therefore reaches the min boundary without waiting for the next 9.5 s sample,
+which is what makes an excursion that straddles the boundary deliverable at all.
+With constant input these expiries find nothing due, so they buy nothing in that
+row - the cost is real and the benefit is elsewhere; scheduling is **not**
+optimised in this phase.
+
+The three counts are not interchangeable:
+
+- **timer callbacks** - `slot` and `disp`, the software timers that actually run.
+- **event-loop iterations** - `sWake + tWake`: each simulated event runs one
+  `report_handler()` pass, exactly as one `app_task()` pass does.
+- **physical MCU wake-ups** - **not modelled**. A real wake services every expired
+  timer, and an expiry that coincides with an acquisition or a poll interval
+  costs nothing extra. The harness models neither sleep, nor polling, nor that
+  coalescing, so 1,728 is an upper bound on wake-ups and no energy, current or
+  Equinox claim follows from it.
+
+The deployed configuration is untouched: temperature 10 s / 300 s with a
+reportable change of 5 (0.05 degC), humidity 30 s / 300 s with 100 (1 % RH),
+read interval 10 s.
+
 ## 10. Hardware validation requirements
 
 Nothing below has been run. Each row is a bench or network measurement that the
@@ -843,9 +989,14 @@ host suite cannot make, and none of them substitutes for another.
 | 5 | Behaviour under real submission failure | `af_dataSend()` is stubbed | pull the coordinator during a reporting window; the change is delivered after rejoin, not lost |
 | 6 | Transient handling on a real sensor | needs a controlled step, e.g. a warm finger | an excursion shorter than the minimum interval is *allowed* to be missed; one longer than it must be delivered |
 | 7 | Invalid-value transitions (F02/F03 interaction) | needs a supply sweep | `0x8000` / `0xFFFF` appear on the attribute and recover, and the reporting schedule resumes without a burst |
+| 8 | Reportable-change re-evaluation | needs the real noise floor and the real airtime cost | decide whether 0.05 degC / 1 % RH stays deployed; meaningful only after rows 3 and 6 |
 
-Row 3 is the one that decides whether the deployed reportable change should be
-raised; it cannot be answered by counting commands.
+Rows 3 and 8 together decide whether the deployed reportable change should be
+raised. Neither can be answered by counting commands, and **row 8 is recorded as
+an F08 hardware-validation task**, not as an F04 correction: F04 is not allowed to
+change the configuration (section 9.5), and the volume seen in section 9.3 is a
+consequence of a threshold that sits at or below the sensor noise floor, which is
+a deployment decision.
 
 ---
 
