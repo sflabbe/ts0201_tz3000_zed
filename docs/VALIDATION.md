@@ -14,6 +14,21 @@ This file is the consolidated plan for F02, F03, F04 and F06. Execution order,
 equipment, gates and authorisations are in `docs/F08_PLAN.md`; hardware and
 programming facts are in `docs/HARDWARE.md`.
 
+The radio module is a Tuya **ZTU** with **1 MiB** of flash (datasheet), while the
+firmware is compiled for 512 KiB. That is safe - the MAC and calibration
+addresses are found at run time - but it means the flash **dump size must come
+from the JEDEC ID**, not from the build (`docs/HARDWARE.md` section 6). Every
+gate below runs on **D3**, the experimental unit; **D1** (the LADDA node) and
+**D2** (the factory reference) are preserved untouched.
+
+The programming header **P2 is identified** (`docs/hardware/pinout.svg`): P2.1 TX
+(PB1) and P2.2 RX (PB7) give a UART, so a `UART_PRINTF_MODE=ON` build can log raw
+ADC values, sensor error codes and reporting events for G1, G2, G4 and G5 without
+adding a single Zigbee attribute. That is the preferred evidence path where it
+applies - and it is why F07's diagnostic counters remain unnecessary. Energy (G6)
+is the exception: printing costs time and current, so it is measured on the
+**release** build only.
+
 ## Open questions
 
 | # | Question | Consequence |
@@ -113,6 +128,10 @@ trip point the F03 build publishes the invalid values by design, which is the
 expected behaviour and not a measurement result. Conversely, the gate cannot be
 validated on an ungated build at all.
 
+A third image exists and is not used for either sweep: the **factory Tuya
+firmware on D2**. It is the reference for "what did the device do before
+conversion" and is never flashed.
+
 ## Setup
 
 - Stable adjustable supply in place of the cells, current limit set well above
@@ -197,7 +216,7 @@ Unmeasured unless stated. Gate IDs match `docs/F08_PLAN.md`.
 | 7 | Reporting timing, min/max spacing | F04 row 1 | 24 h coordinator log per attribute; >= 95 % of consecutive reports within `[min, max + 1 s]`, none below the minimum | G5 |
 | 8 | Periodic report with an unchanged value | F04 row 2 | 24 h in still air: one report per `maxInterval` per attribute, value unchanged | G5 |
 | 9 | Configuration persistence | F04 | change intervals and offsets, power-cycle, verify NV restore and timer reconciliation | G5 |
-| 10 | Failed submissions | F04 row 5 | pull the coordinator during a reporting window; the change is delivered after rejoin, not lost | G5 |
+| 10 | Coordinator outage versus local submission failure | F04 row 5 | outage: pull the coordinator during a window and verify delivery after rejoin. A local `af_dataSend()` refusal is **not** produced that way; it stays host-tested unless an instrumented build is authorised | G5, G5b |
 | 11 | Physical MCU wake-ups and energy | F04 row 3 | current trace over >= 1 h in the constant and noise cases; count radio events and wakes; compare against the 288 reports per attribute per day model | G6 |
 | 12 | Reportable change 0.05 / 0.10 / 0.15 / 0.20 degC | F04 row 8 | 24 h at constant ambient per threshold, change-driven reports counted | G7 |
 | 13 | Thermal response and acquisition latency | F04, F05 | step response against a reference sensor: t63, t90, and the delay from a step to the first report | G8 |
@@ -232,9 +251,13 @@ table-level behaviour.
 |---|---|---|
 | "Nothing in this file has been measured" | this file, header | one in-situ observation exists; everything else is pending |
 | fresh-charge row `voltage` 3100 | this file, Step 0 | replaced by 2899 mV DMM / 2800 / 87 %; the 3100 value is not evidence |
-| "2 years at 10 s, 8 years at 60 s" | `README.md`, "Consumption" | an upstream estimate from a consumption model, never measured on this hardware; do not repeat it as validated |
+| runtime figures in the "Consumption" section | `README.md` | unmeasured upstream estimates, **withdrawn as claims**. No discharge duration is asserted here; G9 records one, it does not predict one |
+| flash capacity is 512 KiB | earlier `docs/HARDWARE.md` | the ZTU datasheet documents **1 MiB**; the build still assumes 512 KiB, and the MAC/calibration lookup follows the real size at run time. The JEDEC ID decides the dump size |
+| SWire recovery is available after a full erase | earlier `docs/HARDWARE.md` | the ROM loader is the vendor's architecture, but access on *this* board is unproven: no such claim before R4 |
+| `--baseline` as the candidate criterion | earlier `docs/F08_PLAN.md` | `--baseline` verifies the **original** v1.0.10 tree. A candidate is verified against its **own** archived artifacts; the published hashes are expected to differ |
 | 288 reports per attribute per day | `docs/REPORTING.md` 9.3 | a host simulation of the production translation unit, not airtime and not a radio measurement |
 | the sensor is fed from the node the ADC monitors | `docs/ROADMAP.md`, F03 | still an assumption; G1 is the test |
+| the P2 assignment was unknown | earlier revisions of these documents | **resolved**: identified by continuity, filed as `docs/hardware/pinout.svg` (`docs/HARDWARE.md` section 2) |
 | temperature wake count rises 5.6 % | `docs/REPORTING.md` 9.5 | software timer callbacks in the model, not physical MCU wake-ups |
 
 None of these corrections changes firmware behaviour, a test expectation or the

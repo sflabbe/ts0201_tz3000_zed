@@ -22,7 +22,7 @@ sequence, and F04 continues into F04.1.
 | F05 | Independent acquisition | **Conditional — assessed, not implemented (SKIP)** | Decouple measurement cadence from reporting cadence; sampling schedule independent of network activity. |
 | F06 | Battery estimation | **Implementation accepted** | Arithmetic correction of the battery percentage mapping: exact scaling of the declared voltage window, saturation, and the curve with its assumptions documented. Chemistry-specific estimation is deferred and is not part of this phase. |
 | F07 | Measurement diagnostics | **Conditional — assessed, not implemented (DEFER)** | Counters/hooks for measurement errors, I2C failures, resets; observable without a UART build. |
-| F08 | Hardware validation and OTA | **F08.0 preparation complete — hardware validation pending** | Bench validation against physical sensors, power measurements, OTA round-trip on real hardware, release packaging. Includes the reporting-threshold evaluation handed over by F04 (`docs/REPORTING.md` section 10, row 8): whether the deployed reportable change should stay, decided from the real noise floor and airtime cost. |
+| F08 | Hardware validation and OTA | **F08.0 — pinout identified, R1 electrical check pending** | Bench validation against physical sensors, power measurements, OTA round-trip on real hardware, release packaging. Includes the reporting-threshold evaluation handed over by F04 (`docs/REPORTING.md` section 10, row 8): whether the deployed reportable change should stay, decided from the real noise floor and airtime cost. |
 
 ## F00 - what was delivered
 
@@ -421,56 +421,75 @@ measures. If the bench shows none, that item becomes `SKIP` as well.
   code, test, attribute, converter or configuration change follows from this
   assessment. Awaiting orchestrator review.
 
-## F08.0 - preparation delivered
+## F08.0 - preparation revised (physical identification)
 
-Research and documentation only: no firmware, test, converter or configuration
-change, no version field touched, and nothing read from, written to, staged or
-flashed on a device. New documents: `docs/HARDWARE.md` (pins, programmer,
-flash map, backup and recovery), `docs/OTA.md` (image format, version gating,
-rollback, coordinator delivery), `docs/F08_PLAN.md` (equipment, gates, sequence,
-acceptance, authorisations). `docs/VALIDATION.md` is now the consolidated plan
-for F02, F03, F04 and F06.
+Documentation and technical assessment only: no firmware, test, SDK, converter or
+configuration change, no version field touched, nothing probed, powered, read,
+erased or flashed, nothing staged or pushed.
 
-- **Pin map verified** for board `0x15` from the board header and the SDK:
-  I2C PC2/PC3, ADC PC5, LED PB4, power LED PA0, button PC0, UART PB1, and SWS on
-  **PA7** (`AS_SWIRE`, 1 MOhm pull-up) - the application never reconfigures it.
-  Whether the PCB exposes a PA7 pad is **assumed**, not verified: the photographs
-  in `doc/images/` are unlabelled. A pinout is not transferred from another
-  TLSR8258 board.
-- **Flash map verified** from `drv_nv.h` and `comm_cfg.h`: application at `0x0`
-  (`BOOT_LOADER_MODE = 0`, so `flash0` is correct and `flash8000` /
-  `flash-bootloader` are not), NV at `0x34000`, OTA slot at `0x40000` (208 KB
-  limit), MAC/IEEE and factory calibration at `0x76000`/`0x77000`, factory-reset
-  byte at `0x79000`. The 512 KB capacity is a build assumption until the JEDEC ID
-  is read.
-- **OTA identity and limits verified**: native `0x6565`/`0x0215`/`0x10103001`
-  versus Tuya migration `0x1141`/`0xD3A3`/`0x1111114b`; container is 56-byte ZCL
-  header + 6-byte sub-element + payload (`154,484 + 62 = 154,546`, checked
-  against the published file); the firmware image's version, `TLNK` flag, length
-  and trailing CRC32 were recomputed and match.
-- **Version rule verified in `ota.c`**: manufacturer and image type must match,
-  an **equal** file version is silently ignored, a **lower** one is accepted
-  because the WWAH downgrade guard is compiled out. Consequence: an experimental
-  image built from this tree with the unchanged version **cannot be installed by
-  OTA at all**, and rollback by OTA depends on raising a version or on the
-  coordinator serving a lower one. Report the SWire restore as the guaranteed
-  rollback; `docs/OTA.md` lists four paths with their limits.
-- **Recorded telemetry corrected.** `docs/VALIDATION.md` now carries the in-situ
-  observation from the original v1.0.10 firmware - 2899 mV DMM at the cells,
-  `voltage` 2800, `percentage` 87 % - and the earlier `3100` row is removed as
-  non-evidence. The implied ADC error is 0-3 mV at 2899 mV only, does not cover
-  2200-2600 mV where the gate acts, and is a bound, not a calibration.
-- **All seven `BLOCKED` tests mapped** to the evidence that closes them
-  (`docs/VALIDATION.md`). Six need the bench; the seventh (`minInterval` `0xFFFF`
-  with `maxInterval` 0) is test infrastructure, not hardware, and must not be
-  scheduled as bench time.
-- **Execution plan** (`docs/F08_PLAN.md`): recovery gates R1-R4 before any write,
-  then gates G1-G12 split into mandatory release gates and optional
-  characterisation, with acceptance criteria, evidence per gate, nine activities
-  that need explicit authorisation, and stop conditions.
-- Status: preparation complete, **no device action taken**, awaiting orchestrator
-  review. The first bench step is R1 (chip and flash identification), which
-  requires authorisation A1.
+New physical evidence changes the plan. The radio module is a Tuya **ZTU**
+(module P/N `2.01.03.00300`): the datasheet gives 18 pins in three rows at
+1.4 +/- 0.1 mm, **SWS on module pin 4** (IC SWS pin 5), GND 13, VCC 14, TX 15,
+RX 16, RESET 18, and **1 MiB of flash**.
+
+- **Pinout identified.** Continuity on the unpowered board gives P2.1 TX (PB1),
+  P2.2 RX (PB7), P2.3 RESET, P2.4 SWS (PA7), P2.5 GND, P2.6 VCC, filed as
+  `docs/hardware/pinout.svg` and `docs/HARDWARE.md` section 2. The chain is now
+  complete: IC PA7 -> module pin 4 [DS] -> P2.4 [M]. Two independent checks
+  agree: the datasheet places SWS on module pin 4, and P2.1/PB1 is the pin the
+  firmware itself configures for its debug UART. Identification is not
+  communication - that is R2.
+- **UART is available.** P2.1/P2.2 expose the debug UART, so a
+  `UART_PRINTF_MODE=ON` build can stream raw ADC values, sensor error codes and
+  reporting events for G1, G2, G4 and G5 without adding Zigbee diagnostic
+  attributes - F07 stays `DEFER` with its rationale intact. Energy (G6) is still
+  measured on the release build: printing costs time and current.
+- **Flash capacity corrected.** The build assumes 512 KiB; the module has 1 MiB.
+  `internalFlashSizeCheck()` selects the MAC and calibration addresses at run
+  time (`0xFF000` / `0xFE000` on 1 MiB, `0x76000` / `0x77000` on 512 KiB, ADC
+  trim at `0xFE0C0` / `0x770C0`), while the NV base stays at the compiled
+  `0x34000`. A 512 KiB dump would miss the identity block entirely, so the dump
+  size comes from the JEDEC ID. Switching the build to `TLSR_8258_1M` is
+  rejected: `drv_hw.c:102-109` spins forever on a 512 KiB part, and the current
+  build runs on both.
+- **Both application slots.** A node updated by OTA runs from `0x40000`; slot
+  `0x0` may be older or erased. A slot is identified by its `TLNK` flag and
+  version, never by address, and the published image is not required to sit at
+  zero.
+- **Confidentiality.** A complete dump contains the Zigbee network key, the IEEE
+  address and the factory trim: dumps stay out of the repository, the issue
+  tracker and the release artifacts; only hashes are recorded.
+- **BCTP** (`docs/HARDWARE.md` section 5): the ESP32-C6 bridge is the primary
+  programmer, evaluated only. `TlsrPgm.py` speaks a programmer-side command set
+  (`CMD_FUNCS`, `CMD_FLASH_*`, `CMD_SWIRE_*`) over UART, so BCTP implements that
+  interpreter plus a bidirectional SWire master at about 0.96 Mbit/s, and the
+  host tool stays unchanged. The risks are per-bit direction handling, not
+  speed, and mechanical contact: Dupont pins are 2.54 mm pitch and cannot bridge
+  a 1.4 mm row, so R1 measures the P2 pitch before a fixture or pigtail is
+  chosen. Nothing has to be bought to start, and no purchase is authorised
+  without R1 evidence. BCTP lives in its own repository; TLSR8656 and SONOFF
+  stay out of scope.
+- **Recovery gates**: R1 physical verification (pinout **done**, pitch and
+  electrical checks pending) - R2 read-only communication and two independent
+  dumps with identical SHA-256 - R3 first authorised write with readback - R4
+  demonstrated functional recovery. R1 and R2 precede R3, and **no SWire
+  recovery claim is made before R4**.
+- **Validation corrections**: G4 (physical I2C failure) is mandatory for closing
+  F02; G5 covers coordinator outages and G5b the local submission failure, which
+  an outage does not demonstrate; G9 records a measured runtime with no prior
+  duration estimate; G12 separates the original-baseline check from candidate
+  reproducibility against its own artifacts. The deployed 10/300/5 reporting
+  configuration stays in force until G7 concludes.
+- **Preserved devices**: D1 the LADDA observation node on v1.0.10 (never
+  flashed), D2 an unconverted factory device, D3 the experimental unit.
+- **BCTP unblocked.** With the pinout resolved, the programmer can be developed
+  in its own repository against a fully documented header. Its wiring is
+  conceptual only (`docs/HARDWARE.md` section 5.2); nothing is implemented here,
+  and no purchase is required: cost to date is 0.00 EUR.
+- Status: documentation revised, **no device action taken by this project**,
+  awaiting orchestrator review. R1's continuity part was performed by the
+  maintainer and is filed; the next step is R1's electrical check, then A2 (the
+  first powered, read-only connection).
 
 ## Gates for later phases
 

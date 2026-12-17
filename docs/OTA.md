@@ -95,6 +95,32 @@ image, which is the Tuya migration path.
 7. **MAC, calibration and NV are not in the OTA payload.** An OTA cannot damage
    the IEEE address or the factory trim; only a SWire erase can.
 
+## Slots and module capacity
+
+The module is a Tuya **ZTU** with **1 MiB** of flash (datasheet; see
+`docs/HARDWARE.md`), while the firmware is compiled for `TLSR_8258_512K`. That
+mismatch is harmless here and must **not** be "fixed" by switching the chip type:
+
+| Item | Behaviour | Source |
+|---|---|---|
+| OTA target | `0x40000` on both layouts, unchanged | [SRC] `drv_nv.h` |
+| OTA size limit | compile-time: `0x34000` (208 KB) in this build, `0x40000` (256 KB) with `TLSR_8258_1M` | [SRC] |
+| NV base | compile-time: `0x34000` in this build, `0x80000` with `TLSR_8258_1M` | [SRC] |
+| MAC / calibration | **runtime**, from the JEDEC MID: `0xFF000` / `0xFE000` on a 1 MiB part | [SRC] `drv_hw.c:92-126` |
+| Running slot | `0x0` or `0x40000`, chosen by the `TLNK` flag; slot `0x0` wins when both are valid | [SRC] `ota.c:129-149` |
+
+Consequences for this phase:
+
+- **The published firmware is not required to sit at address 0.** A node that was
+  updated by OTA runs from `0x40000`, and the image at `0x0` may be an older one
+  or erased. Identify a slot by its `TLNK` flag and version, never by address,
+  and dump both (`docs/HARDWARE.md` section 6).
+- A 1 MiB part is read as 1 MiB, or the identity block at `0xFF000` is missed.
+  The dump size comes from the JEDEC ID, not from the build.
+- Switching the build to `TLSR_8258_1M` would make `internalFlashSizeCheck()`
+  spin forever on a 512 KiB part. The current 512 KiB build runs on both; the
+  cost is unused flash, not behaviour.
+
 ## Consequence for an experimental image
 
 Because of rule 2, **an image built from this tree with the unchanged
@@ -118,7 +144,7 @@ Four paths, in decreasing order of reliability:
 
 | # | Path | Works when | Limits |
 |---|---|---|---|
-| **R1** | **SWire restore** of the archived dump (`TlsrPgm.py we 0 dump.bin`) | always, including a node that will not boot | needs the PA7 pad and the programmer; overwrites NV, so the node must be re-paired |
+| **R1** | **SWire restore** of the archived dump (`TlsrPgm.py we 0 dump.bin`, at the JEDEC-confirmed size) | the intended fallback for any state, **but unproven on this board until R4** | needs P2.4 (SWS, identified by continuity) and a working programmer; overwrites NV, so the node must be re-paired; the dump is **confidential** - it carries the network key, the IEEE address and the factory trim |
 | R2 | OTA of a **rebuild of the v1.0.10 tree repackaged with a higher version** (`zigbee_ota.py -v 0x7f000001`) | an experimental image is installed and the coordinator serves the file | the device then advertises its compiled `0x10103001`, not `0x7f000001`; must be recorded |
 | R3 | OTA of the **published** `0x6565-0215-10103001` image | the installed firmware was compiled with a *higher* version (so `0x10103001` is lower and a downgrade) | refused while the experimental build kept version `0x10103001` (rule 2); Z2M must actually serve a lower version |
 | R4 | OTA of the `0x1141`/`0xD3A3` migration image | never on a converted node | wrong identity; it exists only for the factory firmware |
@@ -131,12 +157,21 @@ newer than the installed version when it is supplied as a local file. The
 documented rule is that Z2M requests the device's manufacturer code, image type
 and installed version before serving, and that downgrades use a separate index;
 what happens with a directly supplied local file is not verifiable here. Treat
-R2 as the primary OTA rollback and R1 as the guaranteed one.
+R2 as the primary OTA rollback and R1 as the last resort - it is the only path
+that works from a dead node, but it is **not** claimed to work on this board
+until R4 passes.
 
 Rolling back also reverses the F06 percentage scale: the reported percentage
 rises by up to 11.5 points at the same voltage (`docs/BATTERY_ESTIMATION.md`
 section 9.2). Record it in the lab log, and do not compare the two eras on one
 graph.
+
+**Why the node must re-pair after conversion** - an inference, not a
+measurement. The factory firmware targets a 1 MiB map with NV at `0x80000`; this
+build places NV at `0x34000` and finds it empty, so the node comes up factory-new
+and the coordinator has to admit it again. The factory NV at `0x80000` is not
+read or erased by this build, but it is also not migrated. Treat it as dead data:
+do not "repair" a converted node by copying old NV.
 
 ## Delivering a local image through Zigbee2MQTT
 
