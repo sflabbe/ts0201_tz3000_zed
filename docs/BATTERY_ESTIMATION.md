@@ -1,11 +1,15 @@
 # Battery estimation - F06.0 investigation, F06.1 implementation
 
-**Status: F06.0 accepted, F06.1 implemented.** `get_battery_level()` in
-`src/app_battery.c` now scales the declared 2200..3100 mV window exactly, the
+**Status: F06.0 accepted, F06.1 implementation accepted.** `get_battery_level()`
+in `src/app_battery.c` now scales the declared 2200..3100 mV window exactly, the
 host suite covers it exhaustively, and chemistry-specific estimation remains
 deferred (section 6.2). No ADC calibration, voltage reporting, F03 threshold,
 sampling cadence or Zigbee configuration was changed. Nothing was flashed,
 staged, committed or pushed.
+
+Terminology note: the attribute value `0` is the bottom of the normalised
+voltage window, not empty capacity and not a state of charge - section 4.4
+separates those three quantities.
 
 Scope note: the orchestrator moved F06 ahead of F04. F04, F05 and later phases
 are unaffected and keep their original scope in `docs/ROADMAP.md`.
@@ -360,15 +364,28 @@ the value the corrected map reports at that voltage.
 Those three intermediate percentages are the truncated half-percent values the
 attribute actually carries (66, 88 and 111 raw units), not rounded expectations.
 
-So there are two different "zeroes":
+So there are three different "zeroes", and only the first one is what the
+attribute can express:
 
-- **0 % of capacity** is at or below 2200 mV, which is also where the node dies.
-  The map's zero and the brown-out point are the same number, so the last few
-  percent are reported from a node that is about to reset.
-- **0 % of usable runtime for this product** is at 2600 mV, where the sensor
-  stops producing valid measurements and the device is reduced to a battery
-  voltage transmitter. How long a pack stays in the 2600-2200 mV band is not
-  measured; section 7, row 9 would establish it.
+- **The attribute's zero** is at or below the 2200 mV lower anchor. It says the
+  measured voltage has reached the bottom of the normalised window and nothing
+  more. It is a property of the map, not a measurement of stored energy.
+- **Zero physical capacity** is a property of the cell and is not measured by
+  this firmware at any point. A cell reading 2200 mV is not empty: it still holds
+  energy, and it is precisely the point where `voltage_detect()` protects the
+  node. Reporting `0` therefore must not be read as "the battery is flat"; the
+  two happen to coincide only in the sense that the node is about to stop
+  publishing anything.
+- **Zero usable runtime for this product** is at 2600 mV, where the sensor stops
+  producing valid measurements and the device is reduced to a battery voltage
+  transmitter. How long a pack stays in the 2600-2200 mV band is not measured;
+  section 7, row 9 would establish it.
+
+Because the map's zero and the protection threshold are the same number, the last
+few percent are reported from a node that is about to reset, and the interval
+between "reported 0 %" and "stopped answering" is short. The converse does not
+hold: a reading above 0 % says nothing about how much charge is left, and a
+reading of 0 % does not mean the cell is discharged.
 
 The gap is visible in the numbers. At the recorded 2899 mV the device reported
 87 % before F06.1 and reports 77.5 % now; at the moment the sensor gate latches

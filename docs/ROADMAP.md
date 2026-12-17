@@ -4,15 +4,22 @@ Phases are executed strictly in order. A phase starts only when the previous one
 accepted; F00 established the baseline and did not implement anything beyond build
 infrastructure.
 
+Execution order: one authorised deviation is on record. The orchestrator moved F06
+(battery estimation) ahead of F04 (reporting correctness) so that the battery
+attribute would stop being misreported before the reporting work began. F04 resumed
+after F06.1 was accepted. The deviation changed the order only: no phase gained or
+lost scope, and F05 and F07 keep their original scope and status. F06 returns to its
+normal place in the sequence, and F04 continues into F04.1.
+
 | Phase | Title | Status | Scope |
 |---|---|---|---|
 | F00 | Reproducible baseline build | **Done** | Documented, pinned build environment for the unmodified upstream firmware; toolchain provenance; reference comparison; difference classification; OTA format documentation; verification that the original Windows TC32 `1.3` package reproduces the release byte for byte. No firmware change. |
 | F01 | Regression test infrastructure | **Done** | Host-side tests for pure logic, golden-image comparison, CI entry point that builds board 0x15 and checks hashes. Requires the toolchain decision from F00 first. |
 | F02 | I2C recovery and measurement validity | **Done** | Bus recovery (clock stretching, stuck SDA), timeout handling, rejecting physically impossible measurements at the driver boundary. |
 | F03 | Voltage safety | **Implementation accepted — hardware validation pending** | Battery/voltage measurement validity: ADC reference handling, plausibility gating, low-voltage behavior. |
-| F04 | Reporting correctness | Not started | Zigbee attribute/reporting conformance: min/max intervals, reportable change, configurable-report handling, no duplicate or stale reports. |
+| F04 | Reporting correctness | **F04.0 audit complete — F04.1 pending** | Zigbee attribute/reporting conformance: min/max intervals, reportable change, configurable-report handling, no duplicate or stale reports. |
 | F05 | Independent acquisition | Not started | Decouple measurement cadence from reporting cadence; sampling schedule independent of network activity. |
-| F06 | Battery estimation | Not started | Model-based battery percentage instead of linear mapping; document the curve and its assumptions. |
+| F06 | Battery estimation | **Implementation accepted — chemistry estimation deferred** | Model-based battery percentage instead of linear mapping; document the curve and its assumptions. |
 | F07 | Measurement diagnostics | Not started | Counters/hooks for measurement errors, I2C failures, resets; observable without a UART build. |
 | F08 | Hardware validation and OTA | Not started | Bench validation against physical sensors, power measurements, OTA round-trip on real hardware, release packaging. |
 
@@ -142,6 +149,73 @@ infrastructure.
   band up to the recovery level counts as lost after the first excursion.
 - Status: implementation accepted, hardware validation pending. No code, test or
   firmware change in this step.
+
+## F04.0 - audit delivered
+
+`docs/REPORTING.md` holds the whole audit; this is the summary. Research and
+documentation only: no code, test, SDK, reporting configuration, acquisition or
+persistent-configuration change, and nothing was flashed, staged, committed or
+pushed.
+
+- Protocol semantics verified against ZCL 07-5123 revision 8 §2.5.7.1.5,
+  §2.5.7.1.6, §2.5.7.1.7 and §2.5.11, the pinned pvvx `v0.1.4.1` (`8935477`),
+  and the SDK's own statement of the same rules. Requirements and implementation
+  preferences are separated in a single table.
+- The ten reporting `XFAIL` cases and the one `BLOCKED` case are each classified:
+  **4 confirmed protocol defects** (two `maxInterval` overruns at different
+  intervals, the reportable-change baseline, and `minInterval` bypassed when
+  `maxInterval` is 0), **4 implementation reliability defects**, **2 incorrect
+  or overly restrictive expectations**, and 1 case that is blocked but not
+  defective. Converting every `XFAIL` to `PASS` is explicitly not the objective:
+  cases 6 and 7 ask for behaviour the protocol does not require, and case 7's
+  stated rationale conflicts with the periodic reporting rule that case 1
+  asserts.
+- Root causes traced to seven items in `src/zigbee/zcl/zcl_reporting.c`, of which
+  two pairs share a single design cause: one timer per table slot makes the
+  minimum and maximum countdowns mutually exclusive, and `prevData` is written
+  in two places with two different meanings.
+- Three strategies compared. The recommendation is the smallest justified
+  correction: keep the countdown fields and one timer per slot, let both
+  countdowns run concurrently, arm the timer at the earliest deadline, advance
+  `prevData` only on a successful submission, and re-test the change at send
+  time. No `reportCfgInfo_t` change, so no NV migration, no new RAM and no new
+  wake source. The elapsed-time/absolute-deadline alternative is rejected on the
+  `clock_time()` 268.4 s wrap and the migration it would force.
+- Production profile measured against the deployed configuration with the
+  unmodified translation unit: 576 commands/day for a constant input (optimal),
+  unchanged by a slow ramp, 0 of 144 one-acquisition transients delivered, and
+  a 19 s minimum spacing where the configured minimum is 10 s.
+- No energy or Equinox benefit is claimed. The wake count does not change, and
+  the transmission count under changing or noisy input rises when the defect is
+  fixed.
+- Status: audit complete, `F04.1` not started, awaiting orchestrator review.
+
+## F06 - what was delivered
+
+- F06.1 accepted on the independent regression result: 233 cases, 216 pass, 10
+  expected reporting defects, 7 blocked, no unexpected result. The battery suite
+  is 33 cases, all `PASS`.
+- `get_battery_level()` (`src/app_battery.c:7-17`) now scales the declared
+  2200..3100 mV window exactly, with explicit saturation and no truncated
+  divisor, replacing `(mv - 2200) / ((3100 - 2200) / 0xC8)` and its 4 mV step.
+  Cost: 16 bytes of flash, no new arithmetic helper, no change to `batteryCb()`,
+  the ADC path, the sampling cadence or the reporting configuration.
+- The original scope stands as written: "model-based battery percentage instead
+  of linear mapping; document the curve and its assumptions". F06.1 satisfies it
+  for the mapping implemented here; **chemistry-specific estimation is deferred**,
+  not completed, on the four grounds in `docs/BATTERY_ESTIMATION.md` §6.2. The
+  deferral is recorded as a deferral.
+- The attribute value `0` is **not** zero battery capacity. `0` means the measured
+  voltage is at or below the 2200 mV lower anchor of the normalised window; a
+  cell at 2200 mV still holds energy and is at the point where `voltage_detect()`
+  protects the node. Zero *usable runtime for this product* is a third quantity,
+  at the 2600 mV sensor gate. `docs/BATTERY_ESTIMATION.md` §4.4 states all three.
+- Two items are recorded as open and outside F06 and outside F04.1: the `0x64`
+  power-on default of the percentage attribute and the 100 mV quantisation of the
+  voltage attribute. Both change a published attribute value and need their own
+  decision.
+- The authorised execution-order deviation is recorded at the top of this file.
+  F05 and F07 keep their original scope and status.
 
 ## Gates for later phases
 
